@@ -2,8 +2,9 @@ import { Box, Text, useApp, useInput, useStdout } from 'ink';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SourceStats } from '../core/item.js';
 import type { Bucket, Rule } from '../core/rules.js';
-import { triage, type Card } from '../core/triage.js';
+import { triage, type Card, type TriageOptions } from '../core/triage.js';
 import type { PollResult } from '../sources/runner.js';
+import { applyState, MemoryStore, snoozeUntil, stateFor, type StateStore } from '../store/state.js';
 import { KIND_LABEL, age, clock, fit } from './format.js';
 
 export interface AppProps {
@@ -12,21 +13,29 @@ export interface AppProps {
   poll: () => Promise<PollResult>;
   now?: () => Date;
   rules?: Rule[];
-  ruleOptions?: { blockingHours?: number; meetingSoonMinutes?: number };
+  triageOptions?: TriageOptions;
+  /** Where done and snooze live. Defaults to memory (tests); the CLI passes SQLite. */
+  store?: StateStore;
   /** Opens a URL; injected so tests never launch a browser. */
   openUrl?: (url: string) => void;
 }
 
 const systemNow = () => new Date();
-const SECTION: Record<Bucket, { label: string; color: string }> = {
+const SECTION: Record<Bucket | 'hidden', { label: string; color: string }> = {
   now: { label: 'NEEDS YOU NOW', color: 'red' },
   today: { label: 'TODAY', color: 'yellow' },
   digest: { label: 'DIGEST', color: 'gray' },
+  hidden: { label: 'HIDDEN BY YOU · u to restore', color: 'blue' },
 };
 
-type Row = { type: 'header'; bucket: Bucket; count: number } | { type: 'card'; card: Card };
+type Row = { type: 'header'; bucket: Bucket | 'hidden'; count: number } | { type: 'card'; card: Card };
 
-export function App({ synthetic, pollSeconds, poll, now = systemNow, rules, ruleOptions, openUrl }: AppProps) {
+export function App({ synthetic, pollSeconds, poll, now = systemNow, rules, triageOptions, openUrl, store: givenStore }: AppProps) {
+  const [fallbackStore] = useState(() => new MemoryStore());
+  const store = givenStore ?? fallbackStore;
+  const [stateVersion, setStateVersion] = useState(0);
+  const [showHidden, setShowHidden] = useState(false);
+  const [notice, setNotice] = useState<string | undefined>();
   const { exit } = useApp();
   const { stdout } = useStdout();
   const [result, setResult] = useState<PollResult>({ items: [], stats: [] });
@@ -62,28 +71,53 @@ export function App({ synthetic, pollSeconds, poll, now = systemNow, rules, rule
   }, [refresh, pollSeconds]);
 
   const at = polledAt ?? now();
-  const view = useMemo(() => triage(result.items, at, rules, ruleOptions), [result, at, rules, ruleOptions]);
+  const view = useMemo(() => applyState(triage(result.items, at, rules, triageOptions), store.list(), at), [result, at, rules, triageOptions, store, stateVersion]);
 
   const rows: Row[] = [];
   const selectable: Card[] = [];
-  for (const bucket of ['now', 'today', 'digest'] as const) {
-    const cards = view.buckets[bucket];
-    rows.push({ type: 'header', bucket, count: cards.length });
-    if (bucket === 'digest' && !showDigest) continue;
-    for (const card of cards) {
-      rows.push({ type: 'card', card });
-      selectable.push(card);
+  const whyHidden = new Map(view.hidden.map((h) => [h.card.id, h.why]));
+  if (showHidden) {
+    rows.push({ type: 'header', bucket: 'hidden', count: view.hidden.length });
+    for (const h of view.hidden) {
+      rows.push({ type: 'card', card: h.card });
+      selectable.push(h.card);
+    }
+  } else {
+    for (const bucket of ['now', 'today', 'digest'] as const) {
+      const cards = view.buckets[bucket];
+      rows.push({ type: 'header', bucket, count: cards.length });
+      if (bucket === 'digest' && !showDigest) continue;
+      for (const card of cards) {
+        rows.push({ type: 'card', card });
+        selectable.push(card);
+      }
     }
   }
   const current = selectable[Math.min(selected, selectable.length - 1)];
+
+  const act = (message: string, change: () => void) => {
+    change();
+    setStateVersion((v) => v + 1);
+    setNotice(message);
+  };
 
   useInput((input, key) => {
     if (input === 'q' || key.escape) exit();
     if (input === 'r') void refresh();
     if (input === 'd') setShowDigest((v) => !v);
+    if (input === 'h') {
+      setShowHidden((v) => !v);
+      setSelected(0);
+    }
     if (input === 'j' || key.downArrow) setSelected((s) => Math.min(s + 1, selectable.length - 1));
     if (input === 'k' || key.upArrow) setSelected((s) => Math.max(s - 1, 0));
     if ((input === 'o' || key.return) && current?.lead.url && openUrl) openUrl(current.lead.url);
+    if (!current) return;
+    if (showHidden && input === 'u') act(`Restored: ${current.title}`, () => store.clear(current.id));
+    if (showHidden) return;
+    if (input === 'x') act(`Done until it changes: ${current.title}`, () => store.set(stateFor(current, 'done', at)));
+    if (input === 's') act(`Snoozed 2h: ${current.title}`, () => store.set(stateFor(current, 'snoozed', at, snoozeUntil('hours', at))));
+    if (input === 'S') act(`Snoozed until tomorrow 09:00: ${current.title}`, () => store.set(stateFor(current, 'snoozed', at, snoozeUntil('tomorrow', at))));
   });
 
   const width = Math.max(60, (stdout as NodeJS.WriteStream).columns ?? 100);
@@ -100,6 +134,7 @@ export function App({ synthetic, pollSeconds, poll, now = systemNow, rules, rule
       <Text wrap="truncate-end">
         <Text bold>Dev Inbox</Text>
         {synthetic && <Text color="yellow"> SYNTHETIC DATA</Text>}
+        {view.hidden.length > 0 && <Text color="blue"> · {view.hidden.length} hidden (h)</Text>}
         <Text dimColor>
           {'  '}
           {result.stats.map((s) => `${s.source} ${s.toolCalls} calls`).join(' · ')} · {view.counts.items} items → {view.counts.cards} cards
@@ -137,9 +172,11 @@ export function App({ synthetic, pollSeconds, poll, now = systemNow, rules, rule
           const { card } = row;
           const isSel = card === current;
           const more = card.items.length - 1;
+          const reason = showHidden ? `${whyHidden.get(card.id) ?? ''}: ${card.verdict.reason}` : card.verdict.reason;
           return (
             <Text key={card.id} inverse={isSel} wrap="truncate-end">
-              {isSel ? '›' : ' '} {fit(KIND_LABEL[card.lead.kind], 7)} {fit(card.verdict.reason, reasonWidth)} <Text dimColor={!isSel}>{card.title}</Text>
+              {isSel ? '›' : ' '} {fit(KIND_LABEL[card.lead.kind], 7)} {view.resurfaced.has(card.id) ? <Text color="magenta">↺ </Text> : null}
+              {fit(reason, reasonWidth)} <Text dimColor={!isSel}>{card.title}</Text>
               {more > 0 ? <Text color="cyan"> +{more}</Text> : null}
             </Text>
           );
@@ -159,7 +196,10 @@ export function App({ synthetic, pollSeconds, poll, now = systemNow, rules, rule
             )}
           </>
         )}
-        <Text dimColor>j/k move · o open · d digest · r refresh · q quit</Text>
+        {notice && <Text color="green" wrap="truncate-end">{notice}</Text>}
+        <Text dimColor>
+          {showHidden ? 'j/k move · u restore · h back · q quit' : 'j/k move · o open · x done · s/S snooze · d digest · h hidden · r refresh · q quit'}
+        </Text>
       </Box>
     </Box>
   );

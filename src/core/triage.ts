@@ -1,4 +1,6 @@
+import { linkDeploys } from './deploys.js';
 import type { InboxItem } from './item.js';
+import { resolvePeople, type Identity } from './people.js';
 import { BUCKETS, classify, DEFAULT_RULES, type Bucket, type Rule, type RuleContext, type Verdict } from './rules.js';
 
 export interface Card {
@@ -27,10 +29,14 @@ export interface Triage {
   counts: { items: number; cards: number };
 }
 
-export const DEFAULT_RULE_CONTEXT = { blockingHours: 24, meetingSoonMinutes: 15 } as const;
+export const DEFAULT_RULE_CONTEXT = { blockingHours: 24, meetingSoonMinutes: 15, deployStuckMinutes: 30 } as const;
+
+export interface TriageOptions extends Partial<Omit<RuleContext, 'now'>> {
+  people?: Identity[];
+}
 
 /** Which item names the card, in order of preference. The MR title usually carries the ticket key. */
-const TITLE_KINDS: InboxItem['kind'][] = ['mr', 'review', 'approval', 'issue'];
+const TITLE_KINDS: InboxItem['kind'][] = ['mr', 'review', 'approval', 'deploy', 'issue'];
 const bucketRank = (b: Bucket) => BUCKETS.indexOf(b);
 const waitedMs = (i: InboxItem, now: Date) => (i.waiting ? now.getTime() - new Date(i.waiting.since).getTime() : 0);
 
@@ -47,9 +53,11 @@ function better(a: { item: InboxItem; verdict: Verdict }, b: { item: InboxItem; 
  * Tier 0, no model: classify every item, merge items that share a correlation key into one card
  * (union-find), and pick the most urgent item as the card's lead. Meetings are kept apart and linked.
  */
-export function triage(items: InboxItem[], now: Date, rules: Rule[] = DEFAULT_RULES, opts: Partial<RuleContext> = {}): Triage {
-  const ctx: RuleContext = { ...DEFAULT_RULE_CONTEXT, ...opts, now };
-  const unique = [...new Map(items.map((i) => [i.id, i])).values()];
+export function triage(items: InboxItem[], now: Date, rules: Rule[] = DEFAULT_RULES, opts: TriageOptions = {}): Triage {
+  const { people, ...ruleOpts } = opts;
+  const ctx: RuleContext = { ...DEFAULT_RULE_CONTEXT, ...ruleOpts, now };
+  const deduped = [...new Map(items.map((i) => [i.id, i])).values()];
+  const unique = linkDeploys(resolvePeople(deduped, people));
   const judged = unique.map((item) => ({ item, verdict: classify(item, ctx, rules) }));
   const work = judged.filter((j) => j.item.kind !== 'meeting');
 

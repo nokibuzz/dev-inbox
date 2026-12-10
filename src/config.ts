@@ -1,5 +1,8 @@
 import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { Identity } from './core/people.js';
 import type { DeclarativeCall } from './sources/declarative.js';
 import type { SourceConfig } from './sources/types.js';
 
@@ -8,7 +11,11 @@ export interface AppConfig {
   /** True while any source is synthetic; the UI labels the data. */
   synthetic: boolean;
   sources: SourceConfig[];
-  rules?: { blockingHours?: number; meetingSoonMinutes?: number };
+  rules?: { blockingHours?: number; meetingSoonMinutes?: number; deployStuckMinutes?: number };
+  /** Name the same person across tools, e.g. { "name": "Marko P", "aliases": ["marko.p", "mpetrovic"] }. */
+  people?: Identity[];
+  /** SQLite state file. Default: ~/.dev-inbox/state.db, or state-synthetic.db for synthetic data. */
+  statePath?: string;
 }
 
 /**
@@ -33,7 +40,7 @@ export const GOOGLE_CALENDAR_CALLS: DeclarativeCall[] = [
   },
 ];
 
-function syntheticServer(kind: 'gitlab' | 'jira' | 'calendar') {
+function syntheticServer(kind: 'gitlab' | 'jira' | 'calendar' | 'argocd') {
   // Works from src/ (tsx: .ts + tsx loader in execArgv) and from dist/ (.js).
   const ext = import.meta.url.endsWith('.ts') ? '.ts' : '.js';
   const serverPath = fileURLToPath(new URL(`./synthetic/server${ext}`, import.meta.url));
@@ -42,7 +49,7 @@ function syntheticServer(kind: 'gitlab' | 'jira' | 'calendar') {
   return { transport: 'stdio' as const, command: process.execPath, args: [...process.execArgv, serverPath, kind], env };
 }
 
-/** Default: three SYNTHETIC MCP servers over stdio (GitLab, Jira, calendar). */
+/** Default: four SYNTHETIC MCP servers over stdio (GitLab, Jira, calendar, Argo CD). */
 export function defaultConfig(): AppConfig {
   return {
     pollSeconds: 60,
@@ -51,6 +58,7 @@ export function defaultConfig(): AppConfig {
       { id: 'gitlab', type: 'gitlab', server: syntheticServer('gitlab') },
       { id: 'jira', type: 'jira', server: syntheticServer('jira') },
       { id: 'calendar', type: 'declarative', server: syntheticServer('calendar'), options: { calls: GOOGLE_CALENDAR_CALLS } },
+      { id: 'argocd', type: 'argocd', server: syntheticServer('argocd'), options: { uiUrl: 'https://argocd.example.com' } },
     ],
   };
 }
@@ -66,6 +74,13 @@ export async function loadConfig(path?: string): Promise<AppConfig> {
   // Placeholders are expanded only for enabled sources, so a disabled one needs no secrets.
   const sources = (file.sources ?? base.sources).filter((s) => s.enabled !== false).map((s) => expandEnv(s) as SourceConfig);
   return { ...base, synthetic: false, ...file, sources };
+}
+
+/** Synthetic and real state never mix: a demo must not hide real cards, or the other way round. */
+export function statePath(config: AppConfig): string {
+  if (config.statePath) return config.statePath;
+  const home = process.env.DEV_INBOX_HOME ?? join(homedir(), '.dev-inbox');
+  return join(home, config.synthetic ? 'state-synthetic.db' : 'state.db');
 }
 
 function expandEnv(value: unknown): unknown {

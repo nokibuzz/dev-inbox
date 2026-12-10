@@ -39,6 +39,11 @@ export interface GlMergeRequest {
   references: { full: string };
   /** GitLab's detailed_merge_status: mergeable, conflict, not_approved, ci_must_pass, ... */
   detailed_merge_status: string;
+  target_branch: string;
+  sha: string;
+  merge_commit_sha: string | null;
+  squash_commit_sha: string | null;
+  merged_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -47,6 +52,8 @@ export interface GlPipeline {
   project_id: number;
   status: 'success' | 'failed' | 'running';
   ref: string;
+  sha: string;
+  updated_at: string;
   web_url: string;
   user: GlUser;
   created_at: string;
@@ -64,6 +71,17 @@ export interface SyntheticOptions {
   seed: number;
   /** Fixed "now" so timestamps do not drift between runs. */
   now: Date;
+}
+
+/** Deterministic fake commit SHA from a label, so GitLab and Argo CD data agree without shared state. */
+export function fakeSha(label: string): string {
+  let h = 2166136261;
+  let out = '';
+  for (let round = 0; out.length < 40; round++) {
+    for (const ch of `${label}#${round}`) h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0;
+    out += h.toString(16).padStart(8, '0');
+  }
+  return out.slice(0, 40);
 }
 
 const user = (username: string): GlUser => ({ username, name: username.replace('.', ' ') });
@@ -93,6 +111,11 @@ export function generateGitlab({ seed, now }: SyntheticOptions): SyntheticGitlab
       project_id: project(p).id,
       references: { full: `${p}!${iid}` },
       detailed_merge_status: status,
+      target_branch: 'main',
+      sha: fakeSha(`head-${p}-${iid}`),
+      merge_commit_sha: null,
+      squash_commit_sha: null,
+      merged_at: null,
       created_at: ago(minutesAgo + 60),
       updated_at: ago(minutesAgo),
     };
@@ -109,6 +132,21 @@ export function generateGitlab({ seed, now }: SyntheticOptions): SyntheticGitlab
   const someoneElse = mr(15, 'acme/payments-api', 'Bump Spring Boot to latest patch', 'jelena.s', ['nikola.v'], 'not_approved', 8 * 60);
   const approval = mr(16, 'acme/web-app', 'WEB-215: Expose p99 latency in Grafana dashboard', 'ana.k', ['jelena.s'], 'not_approved', 30 * 60);
   mr(17, 'platform/auth-service', 'AUTH-36: Script to rotate signing keys', SYNTHETIC_ME, [], 'not_approved', 28 * 60);
+
+  // Deploy follow-through: my merged MRs. Argo CD data (argocdData.ts) uses the same SHAs.
+  const merged = (iid: number, p: ProjectPath, title: string, minutesAgo: number, squash = false) => {
+    const m = mr(iid, p, title, SYNTHETIC_ME, ['ana.k'], 'mergeable', minutesAgo);
+    m.state = 'merged';
+    m.merged_at = ago(minutesAgo);
+    // Squash merges leave merge_commit_sha empty in some setups; the adapter must fall back.
+    if (squash) m.squash_commit_sha = fakeSha(`merge-${p}-${iid}`);
+    else m.merge_commit_sha = fakeSha(`merge-${p}-${iid}`);
+    return m;
+  };
+  const degraded = merged(18, 'acme/payments-api', 'PAY-99: Cache exchange rates for 60 seconds', 50);
+  const healthy = merged(19, 'acme/web-app', 'WEB-200: Lazy-load dashboard charts', 3 * 60, true);
+  const stuck = merged(20, 'platform/auth-service', 'AUTH-30: Upgrade the JWT library', 75);
+  const mainRed = merged(21, 'acme/infra', 'OPS-70: Tighten network policy for workers', 25);
 
   const todos: GlTodo[] = [];
   const todo = (action: string, target: GlMergeRequest | { p: ProjectPath; iid: number; title: string }, author: string, minutesAgo: number) => {
@@ -140,19 +178,34 @@ export function generateGitlab({ seed, now }: SyntheticOptions): SyntheticGitlab
   }
 
   const pipelines: GlPipeline[] = [];
-  const pipeline = (m: GlMergeRequest | { project_id: number; source_branch: string }, status: GlPipeline['status'], username: string, minutesAgo: number) => {
+  const pipeline = (
+    m: GlMergeRequest | { project_id: number; source_branch: string },
+    status: GlPipeline['status'],
+    username: string,
+    minutesAgo: number,
+    onTarget = false,
+  ) => {
     const id = 70000 + pipelines.length;
     const p = projects.find((x) => x.id === m.project_id)!;
+    const isMr = 'iid' in m;
+    const sha = isMr ? (onTarget ? (m.merge_commit_sha ?? m.squash_commit_sha ?? m.sha) : m.sha) : fakeSha(`main-${id}`);
     pipelines.push({
       id,
       project_id: p.id,
       status,
-      ref: m.source_branch,
+      ref: onTarget && isMr ? m.target_branch : m.source_branch,
+      sha,
       web_url: `${HOST}/${p.path_with_namespace}/-/pipelines/${id}`,
       user: user(username),
-      created_at: ago(minutesAgo),
+      created_at: ago(minutesAgo + 12),
+      updated_at: ago(minutesAgo),
     });
   };
+  // Pipelines on main after my merges (finished `minutesAgo`).
+  pipeline(degraded, 'success', SYNTHETIC_ME, 38, true);
+  pipeline(healthy, 'success', SYNTHETIC_ME, 2.7 * 60, true);
+  pipeline(stuck, 'success', SYNTHETIC_ME, 62, true);
+  pipeline(mainRed, 'failed', SYNTHETIC_ME, 12, true);
   pipeline(myFailing, 'failed', SYNTHETIC_ME, 90);
   pipeline(myFailing, 'failed', SYNTHETIC_ME, 40); // latest is red: report
   pipeline(myConflict, 'failed', SYNTHETIC_ME, 6 * 60);

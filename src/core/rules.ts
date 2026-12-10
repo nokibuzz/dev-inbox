@@ -9,6 +9,8 @@ export interface RuleContext {
   blockingHours: number;
   /** A meeting starting within this many minutes goes to "now". */
   meetingSoonMinutes: number;
+  /** A passed pipeline with no deploy after this many minutes is worth a look. */
+  deployStuckMinutes: number;
 }
 
 export interface Verdict {
@@ -36,6 +38,11 @@ export function duration(hours: number): string {
   return `${Math.round(hours / 24)} days`;
 }
 
+const BAD_HEALTH = ['Degraded', 'Missing'];
+const BAD_PHASE = ['Failed', 'Error'];
+/** "OPS-70" if the title has a ticket key, else "!21" from the MR ref. */
+const shortRef = (i: InboxItem) => /\b[A-Z][A-Z0-9]{1,9}-\d+\b/.exec(i.title)?.[0] ?? (i.ref?.match(/![0-9]+$/)?.[0] ?? i.title);
+
 const clock = (iso: string) =>
   new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
 
@@ -49,6 +56,21 @@ export const DEFAULT_RULES: Rule[] = [
     bucket: 'now',
     when: (i, c) => i.kind === 'meeting' && !!i.meeting && minutesUntil(i.meeting.start, c.now) >= 0 && minutesUntil(i.meeting.start, c.now) <= c.meetingSoonMinutes,
     reason: (i, c) => `Starts in ${Math.round(minutesUntil(i.meeting!.start, c.now))} min`,
+  },
+  {
+    id: 'deploy-pipeline-failed',
+    bucket: 'now',
+    when: (i) => i.kind === 'deploy' && i.deploy?.pipeline?.status === 'failed',
+    reason: (i) => `Pipeline on ${i.deploy!.branch} failed after you merged ${shortRef(i)}`,
+  },
+  {
+    id: 'deploy-unhealthy',
+    bucket: 'now',
+    when: (i) => i.kind === 'deploy' && !!i.deploy?.app && (BAD_HEALTH.includes(i.deploy.app.health) || BAD_PHASE.includes(i.deploy.app.phase ?? '')),
+    reason: (i) => {
+      const a = i.deploy!.app!;
+      return BAD_PHASE.includes(a.phase ?? '') ? `Sync of ${a.name} failed for your change` : `${a.name} is ${a.health} after your deploy`;
+    },
   },
   {
     id: 'my-ci-failed',
@@ -91,6 +113,42 @@ export const DEFAULT_RULES: Rule[] = [
     bucket: 'today',
     when: (i, c) => i.kind === 'mr' && !!i.mine && i.status === 'no-reviewer' && hoursSince(i.createdAt, c.now) >= 24,
     reason: (i, c) => `Your MR has had no reviewer for ${duration(hoursSince(i.createdAt, c.now))}`,
+  },
+  {
+    id: 'deploy-stuck',
+    bucket: 'today',
+    when: (i, c) =>
+      i.kind === 'deploy' &&
+      !i.deploy?.app &&
+      i.deploy?.pipeline?.status === 'success' &&
+      !!i.deploy.pipeline.finishedAt &&
+      -minutesUntil(i.deploy.pipeline.finishedAt, c.now) >= c.deployStuckMinutes,
+    reason: (i, c) => `Not deployed ${duration(-minutesUntil(i.deploy!.pipeline!.finishedAt!, c.now) / 60)} after the pipeline passed`,
+  },
+  {
+    id: 'deploy-healthy',
+    bucket: 'digest',
+    when: (i) => i.kind === 'deploy' && i.deploy?.app?.health === 'Healthy' && i.deploy.app.sync === 'Synced',
+    reason: (i) => `Deployed and healthy on ${i.deploy!.app!.name}`,
+  },
+  {
+    id: 'deploy-in-progress',
+    bucket: 'digest',
+    when: (i) => i.kind === 'deploy',
+    reason: (i) =>
+      !i.deploy?.pipeline
+        ? `Merged into ${i.deploy?.branch ?? 'target'}, no pipeline yet`
+        : i.deploy.pipeline.status === 'success'
+          ? 'Pipeline passed, waiting for Argo CD'
+          : i.deploy.app
+            ? `Deploying to ${i.deploy.app.name} (${i.deploy.app.health})`
+            : `Pipeline ${i.deploy.pipeline.status} on ${i.deploy.branch}`,
+  },
+  {
+    id: 'app-unhealthy',
+    bucket: 'digest',
+    when: (i) => i.kind === 'app' && !!i.app && (BAD_HEALTH.includes(i.app.health) || i.app.sync === 'OutOfSync'),
+    reason: (i) => `${i.app!.name} is ${i.app!.health}, ${i.app!.sync}`,
   },
   {
     id: 'meeting-today',

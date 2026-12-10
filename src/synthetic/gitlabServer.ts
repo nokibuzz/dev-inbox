@@ -36,10 +36,11 @@ export function createSyntheticGitlabServer(opts: SyntheticOptions): McpServer {
       inputSchema: {
         scope: z.enum(['created_by_me', 'assigned_to_me', 'review_requested']).optional(),
         state: z.enum(['opened', 'merged', 'all']).optional(),
+        updated_after: z.string().optional(),
       },
       annotations: readOnly,
     },
-    async ({ scope, state }) => {
+    async ({ scope, state, updated_after }) => {
       const me = data.me.username;
       const inScope = (mr: (typeof data.mergeRequests)[number]) => {
         if (scope === 'created_by_me') return mr.author.username === me;
@@ -47,25 +48,37 @@ export function createSyntheticGitlabServer(opts: SyntheticOptions): McpServer {
         if (scope === 'review_requested') return mr.reviewers.some((u) => u.username === me);
         return true;
       };
-      return json(data.mergeRequests.filter((mr) => inScope(mr) && (!state || state === 'all' || mr.state === state)));
+      const after = updated_after ? new Date(updated_after).toISOString() : undefined;
+      return json(
+        data.mergeRequests.filter(
+          (mr) => inScope(mr) && (!state || state === 'all' || mr.state === state) && (!after || mr.updated_at >= after),
+        ),
+      );
     },
   );
 
   server.registerTool(
     'list_pipelines',
     {
-      description: 'List pipelines. Filter by user, status or ref.',
+      description: 'List pipelines. Filter by project, user, status, ref or commit SHA.',
       inputSchema: {
+        project_id: z.union([z.number(), z.string()]).optional(),
         username: z.string().optional(),
         status: z.enum(['success', 'failed', 'running']).optional(),
         ref: z.string().optional(),
+        sha: z.string().optional(),
       },
       annotations: readOnly,
     },
-    async ({ username, status, ref }) =>
+    async ({ project_id, username, status, ref, sha }) =>
       json(
         data.pipelines.filter(
-          (p) => (!username || p.user.username === username) && (!status || p.status === status) && (!ref || p.ref === ref),
+          (p) =>
+            (project_id === undefined || String(p.project_id) === String(project_id)) &&
+            (!username || p.user.username === username) &&
+            (!status || p.status === status) &&
+            (!ref || p.ref === ref) &&
+            (!sha || p.sha === sha),
         ),
       ),
   );

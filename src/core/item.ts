@@ -2,7 +2,7 @@
  * Normalized inbox item. Every source adapter maps its own shapes into this; nothing raw leaks past it.
  * Fields are what the tier-0 rules and the UI need, nothing more (context discipline for later model tiers).
  */
-export type ItemKind = 'review' | 'approval' | 'mention' | 'issue' | 'mr' | 'pipeline' | 'meeting' | 'other';
+export type ItemKind = 'review' | 'approval' | 'mention' | 'issue' | 'mr' | 'pipeline' | 'meeting' | 'deploy' | 'app' | 'other';
 
 export interface InboxItem {
   /** Stable id: `<source id>:<origin>:<native id>`. */
@@ -28,7 +28,37 @@ export interface InboxItem {
   /** Correlation keys: `issue:PAY-101`, `mr:acme/x!12`, `branch:acme/x@feature`. Items sharing a key form one card. */
   keys: string[];
   meeting?: { start: string; end: string; attendees: string[]; agenda?: string };
+  /** Deploy follow-through for one merged change (kind `deploy`), filled in by `linkDeploys`. */
+  deploy?: DeployTrack;
+  /** A deployed application (kind `app`), e.g. an Argo CD Application. */
+  app?: AppStatus;
 }
+
+export interface DeployTrack {
+  sha: string;
+  branch: string;
+  mergedAt: string;
+  pipeline?: { status: string; finishedAt?: string; url?: string };
+  app?: AppStatus;
+}
+
+export interface AppStatus {
+  name: string;
+  /** Argo CD health: Healthy, Progressing, Degraded, Missing, Suspended, Unknown. */
+  health: string;
+  /** Argo CD sync: Synced, OutOfSync, Unknown. */
+  sync: string;
+  /** Last operation phase: Succeeded, Failed, Error, Running. */
+  phase?: string;
+  /** When the last sync finished; the deploy time. */
+  syncedAt?: string;
+  /** Commit SHAs this app runs: the sync revision plus tags of its images that look like SHAs. */
+  shas: string[];
+  url?: string;
+}
+
+/** Correlation key for a commit. Seven hex characters, the length tools usually show and tag images with. */
+export const shaKey = (sha: string) => `sha:${sha.slice(0, 7).toLowerCase()}`;
 
 /** Per-poll numbers per source, kept from day one so evals can measure the host's own cost. */
 export interface SourceStats {

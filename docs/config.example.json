@@ -1,5 +1,6 @@
 {
   "pollSeconds": 120,
+  "people": [{ "name": "Marko P", "aliases": ["marko.p", "marko.p@example.com"] }],
   "rules": { "blockingHours": 24, "meetingSoonMinutes": 15 },
   "sources": [
     {
@@ -27,30 +28,14 @@
     },
     {
       "id": "argocd",
-      "type": "declarative",
-      "enabled": false,
+      "type": "argocd",
       "server": {
         "transport": "stdio",
         "command": "npx",
         "args": ["argocd-mcp@latest", "stdio"],
         "env": { "ARGOCD_BASE_URL": "${ARGOCD_BASE_URL}", "ARGOCD_API_TOKEN": "${ARGOCD_API_TOKEN}", "MCP_READ_ONLY": "true" }
       },
-      "options": {
-        "calls": [
-          {
-            "tool": "list_applications",
-            "items": "items",
-            "kind": "other",
-            "map": {
-              "id": "{metadata.name}",
-              "title": "Argo CD: {metadata.name} is {status.health.status}, {status.sync.status}",
-              "createdAt": "{status.reconciledAt}",
-              "status": "{status.health.status}"
-            },
-            "skipStatus": ["Healthy"]
-          }
-        ]
-      }
+      "options": { "uiUrl": "${ARGOCD_BASE_URL}", "search": "-prod" }
     }
   ]
 }

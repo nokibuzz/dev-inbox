@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { createSyntheticArgocdServer } from './argocdServer.js';
 import { createSyntheticCalendarServer } from './calendarServer.js';
 import { createSyntheticGitlabServer } from './gitlabServer.js';
 import { createSyntheticJiraServer } from './jiraServer.js';
 
-// Stdio entry for the SYNTHETIC MCP servers: `server <gitlab|jira|calendar>`.
+// Stdio entry for the SYNTHETIC MCP servers: `server <gitlab|jira|calendar|argocd>`.
 // Seed and clock are fixed by env for reproducible runs.
 const seed = Number(process.env.DEV_INBOX_SEED ?? 42);
 const now = process.env.DEV_INBOX_NOW ? new Date(process.env.DEV_INBOX_NOW) : new Date();
@@ -15,6 +16,7 @@ const factories: Record<string, () => McpServer> = {
   gitlab: () => createSyntheticGitlabServer({ seed, now }),
   jira: () => createSyntheticJiraServer({ now }),
   calendar: () => createSyntheticCalendarServer({ now }),
+  argocd: () => createSyntheticArgocdServer({ now }),
 };
 const create = factories[kind];
 if (!create) {
