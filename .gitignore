@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.db
+*.db-*
+.env
+.env.*
+dev-inbox.config.json
+coverage/
