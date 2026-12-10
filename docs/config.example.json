@@ -1,0 +1,56 @@
+{
+  "pollSeconds": 120,
+  "rules": { "blockingHours": 24, "meetingSoonMinutes": 15 },
+  "sources": [
+    {
+      "id": "gitlab",
+      "type": "gitlab",
+      "server": {
+        "transport": "http",
+        "url": "https://gitlab.com/api/v4/mcp",
+        "headers": { "Authorization": "Bearer ${GITLAB_MCP_TOKEN}" }
+      }
+    },
+    {
+      "id": "jira",
+      "type": "jira",
+      "server": {
+        "transport": "http",
+        "url": "https://mcp.atlassian.com/v2/mcp",
+        "headers": { "Authorization": "Basic ${ATLASSIAN_BASIC_AUTH}" }
+      },
+      "options": {
+        "cloudId": "${ATLASSIAN_CLOUD_ID}",
+        "siteUrl": "https://your-site.atlassian.net",
+        "approvalStatuses": ["Awaiting Approval"]
+      }
+    },
+    {
+      "id": "argocd",
+      "type": "declarative",
+      "enabled": false,
+      "server": {
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["argocd-mcp@latest", "stdio"],
+        "env": { "ARGOCD_BASE_URL": "${ARGOCD_BASE_URL}", "ARGOCD_API_TOKEN": "${ARGOCD_API_TOKEN}", "MCP_READ_ONLY": "true" }
+      },
+      "options": {
+        "calls": [
+          {
+            "tool": "list_applications",
+            "items": "items",
+            "kind": "other",
+            "map": {
+              "id": "{metadata.name}",
+              "title": "Argo CD: {metadata.name} is {status.health.status}, {status.sync.status}",
+              "createdAt": "{status.reconciledAt}",
+              "status": "{status.health.status}"
+            },
+            "skipStatus": ["Healthy"]
+          }
+        ]
+      }
+    }
+  ]
+}

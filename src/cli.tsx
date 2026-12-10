@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { render } from 'ink';
+import { spawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { loadConfig } from './config.js';
-import type { FetchStats, InboxEvent } from './core/event.js';
-import { connect, type McpConnection } from './mcp/connect.js';
-import { fetchGitlab } from './sources/gitlab.js';
+import { triage } from './core/triage.js';
+import { connectSources, pollAll } from './sources/runner.js';
 import { App } from './ui/App.js';
 
 const { values } = parseArgs({
@@ -18,29 +18,50 @@ const { values } = parseArgs({
 const config = await loadConfig(values.config);
 if (values.interval) config.pollSeconds = Number(values.interval);
 
-const connections: McpConnection[] = [];
-const gitlab = config.sources.gitlab ? await connect('gitlab', config.sources.gitlab) : undefined;
-if (gitlab) connections.push(gitlab);
+// DEV_INBOX_NOW pins the clock for rules and UI too, so ages match the synthetic data.
+const fixedNow = process.env.DEV_INBOX_NOW ? new Date(process.env.DEV_INBOX_NOW) : undefined;
+const now = () => fixedNow ?? new Date();
 
-async function fetchAll(): Promise<{ events: InboxEvent[]; stats: FetchStats[] }> {
-  const results = await Promise.all([gitlab ? fetchGitlab(gitlab) : undefined]);
-  const done = results.filter((r) => r !== undefined);
-  return { events: done.flatMap((r) => r.events), stats: done.map((r) => r.stats) };
+const { sources, errors } = await connectSources(config.sources);
+for (const e of errors) console.error(`dev-inbox: could not connect ${e}`);
+const poll = () => pollAll(sources, now());
+const closeAll = () => Promise.allSettled(sources.map((s) => s.conn.close()));
+
+function openUrl(url: string) {
+  if (!/^https?:\/\//.test(url)) return;
+  const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';
+  spawn(cmd, [url], { stdio: 'ignore', detached: true }).unref();
 }
 
-const closeAll = () => Promise.allSettled(connections.map((c) => c.close()));
-
 if (values.once || !process.stdout.isTTY) {
-  // Non-interactive: one poll, JSON lines on stdout. Useful for scripts, CI and evals.
-  const { events, stats } = await fetchAll();
-  for (const e of events) console.log(JSON.stringify(e));
-  console.error(JSON.stringify({ synthetic: config.synthetic, stats }));
+  // Non-interactive: one poll, the triaged view as JSON. For scripts, CI and evals.
+  const result = await poll();
+  const view = triage(result.items, now(), undefined, config.rules);
+  const card = (c: (typeof view.buckets.now)[number]) => ({
+    reason: c.verdict.reason,
+    rule: c.verdict.ruleId,
+    kind: c.lead.kind,
+    title: c.title,
+    ref: c.lead.ref,
+    url: c.lead.url,
+    items: c.items.map((i) => i.item.id),
+  });
+  const out = {
+    synthetic: config.synthetic,
+    at: now().toISOString(),
+    counts: view.counts,
+    now: view.buckets.now.map(card),
+    today: view.buckets.today.map(card),
+    digest: view.buckets.digest.map(card),
+    meetings: view.meetings.map((m) => ({ start: m.item.meeting!.start, title: m.item.title, reason: m.verdict.reason, related: m.related.map((c) => c.lead.ref) })),
+    stats: result.stats,
+  };
+  console.log(JSON.stringify(out, null, 2));
   await closeAll();
 } else {
-  // DEV_INBOX_NOW pins the clock for the UI too, so ages match the synthetic data.
-  const fixedNow = process.env.DEV_INBOX_NOW ? new Date(process.env.DEV_INBOX_NOW) : undefined;
-  const now = fixedNow ? () => fixedNow : undefined;
-  const app = render(<App synthetic={config.synthetic} pollSeconds={config.pollSeconds} fetchAll={fetchAll} now={now} />);
+  const app = render(
+    <App synthetic={config.synthetic} pollSeconds={config.pollSeconds} poll={poll} now={now} ruleOptions={config.rules} openUrl={openUrl} />,
+  );
   await app.waitUntilExit();
   await closeAll();
 }

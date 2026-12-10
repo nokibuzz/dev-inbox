@@ -1,42 +1,82 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import type { ServerConfig } from './mcp/connect.js';
+import type { DeclarativeCall } from './sources/declarative.js';
+import type { SourceConfig } from './sources/types.js';
 
 export interface AppConfig {
   pollSeconds: number;
-  /** True while any source is the synthetic server; the UI labels the data. */
+  /** True while any source is synthetic; the UI labels the data. */
   synthetic: boolean;
-  sources: { gitlab?: ServerConfig };
+  sources: SourceConfig[];
+  rules?: { blockingHours?: number; meetingSoonMinutes?: number };
 }
 
-/** Default: the SYNTHETIC GitLab MCP server over stdio, with a fixed seed. */
-export function defaultConfig(): AppConfig {
+/**
+ * Google Calendar `list_events` read through the declarative adapter: the whole calendar source is config.
+ * The same spec works against the real Google Calendar MCP server once auth is set up.
+ */
+export const GOOGLE_CALENDAR_CALLS: DeclarativeCall[] = [
+  {
+    tool: 'list_events',
+    args: { calendarId: 'primary', timeMin: '{todayStart}', timeMax: '{todayEnd}' },
+    items: 'items',
+    kind: 'meeting',
+    map: {
+      id: '{id}',
+      title: '{summary}',
+      url: '{htmlLink}',
+      createdAt: '{start.dateTime}',
+      status: '{status}',
+      meeting: { start: '{start.dateTime}', end: '{end.dateTime}', attendees: '{attendees[].displayName}', agenda: '{description}' },
+    },
+    skipStatus: ['cancelled'],
+  },
+];
+
+function syntheticServer(kind: 'gitlab' | 'jira' | 'calendar') {
   // Works from src/ (tsx: .ts + tsx loader in execArgv) and from dist/ (.js).
-  const serverPath = fileURLToPath(new URL(`./synthetic/server${import.meta.url.endsWith('.ts') ? '.ts' : '.js'}`, import.meta.url));
+  const ext = import.meta.url.endsWith('.ts') ? '.ts' : '.js';
+  const serverPath = fileURLToPath(new URL(`./synthetic/server${ext}`, import.meta.url));
+  const env: Record<string, string> = { DEV_INBOX_SEED: process.env.DEV_INBOX_SEED ?? '42' };
+  if (process.env.DEV_INBOX_NOW) env.DEV_INBOX_NOW = process.env.DEV_INBOX_NOW;
+  return { transport: 'stdio' as const, command: process.execPath, args: [...process.execArgv, serverPath, kind], env };
+}
+
+/** Default: three SYNTHETIC MCP servers over stdio (GitLab, Jira, calendar). */
+export function defaultConfig(): AppConfig {
   return {
     pollSeconds: 60,
     synthetic: true,
-    sources: {
-      gitlab: {
-        transport: 'stdio',
-        command: process.execPath,
-        args: [...process.execArgv, serverPath],
-        env: { DEV_INBOX_SEED: process.env.DEV_INBOX_SEED ?? '42', ...(process.env.DEV_INBOX_NOW ? { DEV_INBOX_NOW: process.env.DEV_INBOX_NOW } : {}) },
-      },
-    },
+    sources: [
+      { id: 'gitlab', type: 'gitlab', server: syntheticServer('gitlab') },
+      { id: 'jira', type: 'jira', server: syntheticServer('jira') },
+      { id: 'calendar', type: 'declarative', server: syntheticServer('calendar'), options: { calls: GOOGLE_CALENDAR_CALLS } },
+    ],
   };
 }
 
 /**
- * Optional JSON config file. Example for the real GitLab MCP server (not yet tried, see ADR 0001):
- * { "synthetic": false, "sources": { "gitlab": { "transport": "http", "url": "https://gitlab.com/api/v4/mcp",
- *   "headers": { "Authorization": "Bearer <fine-grained PAT>" } } } }
- * Secrets: prefer `${ENV_VAR}` placeholders; they are expanded from the environment.
+ * Optional JSON config file; see docs/config.example.json. Its `sources` replace the synthetic ones.
+ * Secrets: use `${ENV_VAR}` placeholders, expanded from the environment, never literal tokens.
  */
 export async function loadConfig(path?: string): Promise<AppConfig> {
   const base = defaultConfig();
   if (!path) return base;
-  const raw = (await readFile(path, 'utf8')).replace(/\$\{(\w+)\}/g, (_, name: string) => process.env[name] ?? '');
-  const file = JSON.parse(raw) as Partial<AppConfig>;
-  return { ...base, ...file, sources: { ...base.sources, ...file.sources } };
+  const file = JSON.parse(await readFile(path, 'utf8')) as Partial<AppConfig>;
+  // Placeholders are expanded only for enabled sources, so a disabled one needs no secrets.
+  const sources = (file.sources ?? base.sources).filter((s) => s.enabled !== false).map((s) => expandEnv(s) as SourceConfig);
+  return { ...base, synthetic: false, ...file, sources };
+}
+
+function expandEnv(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return value.replace(/\$\{(\w+)\}/g, (_m, name: string) => {
+      const v = process.env[name];
+      if (v === undefined) throw new Error(`config: environment variable ${name} is not set`);
+      return v;
+    });
+  }
+  if (Array.isArray(value)) return value.map(expandEnv);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, expandEnv(v)]));
+  return value;
 }
