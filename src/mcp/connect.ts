@@ -2,10 +2,11 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import { FileOAuthProvider, type OAuthOptions } from './oauth.js';
 
 export type ServerConfig =
   | { transport: 'stdio'; command: string; args?: string[]; env?: Record<string, string> }
-  | { transport: 'http'; url: string; headers?: Record<string, string> }
+  | { transport: 'http'; url: string; headers?: Record<string, string>; oauth?: OAuthOptions }
   | { transport: 'custom'; create: () => Transport };
 
 export interface McpConnection {
@@ -15,7 +16,8 @@ export interface McpConnection {
   close(): Promise<void>;
 }
 
-export async function connect(name: string, config: ServerConfig): Promise<McpConnection> {
+/** `name` is the source id; OAuth tokens are stored under it. */
+export async function connect(name: string, config: ServerConfig, opts: { authProvider?: FileOAuthProvider } = {}): Promise<McpConnection> {
   const transport =
     config.transport === 'stdio'
       ? new StdioClientTransport({
@@ -25,7 +27,10 @@ export async function connect(name: string, config: ServerConfig): Promise<McpCo
           stderr: 'ignore',
         })
       : config.transport === 'http'
-        ? new StreamableHTTPClientTransport(new URL(config.url), { requestInit: { headers: config.headers } })
+        ? new StreamableHTTPClientTransport(new URL(config.url), {
+            requestInit: { headers: config.headers },
+            authProvider: config.oauth ? (opts.authProvider ?? new FileOAuthProvider(name, config.oauth)) : undefined,
+          })
         : config.create();
 
   const client = new Client({ name: `dev-inbox/${name}`, version: '0.0.1' });
@@ -35,6 +40,10 @@ export async function connect(name: string, config: ServerConfig): Promise<McpCo
     client,
     async callJson<T>(tool: string, args: Record<string, unknown> = {}) {
       const result = await client.callTool({ name: tool, arguments: args });
+      // Servers with an output schema return structuredContent; others return JSON as text.
+      if (!result.isError && result.structuredContent) {
+        return { value: result.structuredContent as T, bytes: JSON.stringify(result.structuredContent).length };
+      }
       const blocks = (result.content ?? []) as Array<{ type: string; text?: string }>;
       const text = blocks
         .filter((b) => b.type === 'text')

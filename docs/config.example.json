@@ -1,7 +1,18 @@
 {
   "pollSeconds": 120,
-  "people": [{ "name": "Marko P", "aliases": ["marko.p", "marko.p@example.com"] }],
-  "rules": { "blockingHours": 24, "meetingSoonMinutes": 15 },
+  "people": [
+    {
+      "name": "Marko P",
+      "aliases": [
+        "marko.p",
+        "marko.p@example.com"
+      ]
+    }
+  ],
+  "rules": {
+    "blockingHours": 24,
+    "meetingSoonMinutes": 15
+  },
   "sources": [
     {
       "id": "gitlab",
@@ -9,7 +20,9 @@
       "server": {
         "transport": "http",
         "url": "https://gitlab.com/api/v4/mcp",
-        "headers": { "Authorization": "Bearer ${GITLAB_MCP_TOKEN}" }
+        "headers": {
+          "Authorization": "Bearer ${GITLAB_TOKEN}"
+        }
       }
     },
     {
@@ -18,12 +31,16 @@
       "server": {
         "transport": "http",
         "url": "https://mcp.atlassian.com/v2/mcp",
-        "headers": { "Authorization": "Basic ${ATLASSIAN_BASIC_AUTH}" }
+        "headers": {
+          "Authorization": "Basic ${ATLASSIAN_AUTH}"
+        }
       },
       "options": {
         "cloudId": "${ATLASSIAN_CLOUD_ID}",
         "siteUrl": "https://your-site.atlassian.net",
-        "approvalStatuses": ["Awaiting Approval"]
+        "approvalStatuses": [
+          "Awaiting Approval"
+        ]
       }
     },
     {
@@ -32,10 +49,88 @@
       "server": {
         "transport": "stdio",
         "command": "npx",
-        "args": ["argocd-mcp@latest", "stdio"],
-        "env": { "ARGOCD_BASE_URL": "${ARGOCD_BASE_URL}", "ARGOCD_API_TOKEN": "${ARGOCD_API_TOKEN}", "MCP_READ_ONLY": "true" }
+        "args": [
+          "argocd-mcp@latest",
+          "stdio"
+        ],
+        "env": {
+          "ARGOCD_BASE_URL": "${ARGOCD_BASE_URL}",
+          "ARGOCD_API_TOKEN": "${ARGOCD_TOKEN}",
+          "MCP_READ_ONLY": "true"
+        }
       },
-      "options": { "uiUrl": "${ARGOCD_BASE_URL}", "search": "-prod" }
+      "options": {
+        "uiUrl": "${ARGOCD_BASE_URL}",
+        "search": "-prod"
+      }
+    },
+    {
+      "id": "calendar",
+      "type": "declarative",
+      "server": {
+        "transport": "http",
+        "url": "https://calendarmcp.googleapis.com/mcp/v1",
+        "oauth": {
+          "clientId": "YOUR_CLIENT_ID.apps.googleusercontent.com",
+          "clientSecret": "${GOOGLE_CLIENT_SECRET}",
+          "scopes": [
+            "https://www.googleapis.com/auth/calendar.events.readonly",
+            "https://www.googleapis.com/auth/calendar.calendarlist.readonly"
+          ],
+          "authParams": {
+            "access_type": "offline",
+            "prompt": "consent"
+          }
+        }
+      },
+      "options": {
+        "calls": [
+          {
+            "tool": "list_events",
+            "args": {
+              "calendarId": "primary",
+              "startTime": "{todayStartLocal}",
+              "endTime": "{todayEndLocal}",
+              "orderBy": "startTime"
+            },
+            "items": "events",
+            "kind": "meeting",
+            "map": {
+              "id": "{id}",
+              "title": "{summary}",
+              "url": "{htmlLink}",
+              "createdAt": "{start.dateTime}",
+              "status": "{status}",
+              "meeting": {
+                "start": "{start.dateTime}",
+                "end": "{end.dateTime}",
+                "attendees": "{attendees[].email}",
+                "agenda": "{description}"
+              }
+            },
+            "skipStatus": [
+              "cancelled"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "features": {
+    "oauth": true
+  },
+  "theme": "default",
+  "keys": {
+    "G": "action:Grafana"
+  },
+  "actions": [
+    {
+      "name": "Grafana",
+      "run": [
+        "open",
+        "https://grafana.example.com/d/apps?var-app={project}"
+      ],
+      "when": "kind:deploy"
     }
   ]
 }

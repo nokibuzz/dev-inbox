@@ -10,6 +10,8 @@ export const KIND_LABEL: Record<ItemKind, string> = {
   meeting: 'MEET',
   deploy: 'DEPLOY',
   app: 'APP',
+  agent: 'AGENT',
+  job: 'JOB',
   other: 'OTHER',
 };
 

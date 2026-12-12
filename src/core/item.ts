@@ -1,8 +1,21 @@
+import type { TerminalLocation } from '../local/location.js';
 /**
  * Normalized inbox item. Every source adapter maps its own shapes into this; nothing raw leaks past it.
  * Fields are what the tier-0 rules and the UI need, nothing more (context discipline for later model tiers).
  */
-export type ItemKind = 'review' | 'approval' | 'mention' | 'issue' | 'mr' | 'pipeline' | 'meeting' | 'deploy' | 'app' | 'other';
+export type ItemKind =
+  | 'review'
+  | 'approval'
+  | 'mention'
+  | 'issue'
+  | 'mr'
+  | 'pipeline'
+  | 'meeting'
+  | 'deploy'
+  | 'app'
+  | 'agent'
+  | 'job'
+  | 'other';
 
 export interface InboxItem {
   /** Stable id: `<source id>:<origin>:<native id>`. */
@@ -32,6 +45,29 @@ export interface InboxItem {
   deploy?: DeployTrack;
   /** A deployed application (kind `app`), e.g. an Argo CD Application. */
   app?: AppStatus;
+  /** A local coding-agent session or command (kinds `agent`, `job`). */
+  session?: SessionInfo;
+}
+
+/** Program status in the spirit of terminal multiplexers: working, waiting on you, or done. */
+export type SessionState = 'working' | 'waiting' | 'done' | 'failed';
+
+export interface SessionInfo {
+  /** `claude-code`, `codex`, `run`, or whatever an MCP client reports. */
+  tool: string;
+  state: SessionState;
+  /** What it waits for, when waiting: a permission prompt or your next message. */
+  waitingFor?: 'permission' | 'input';
+  cwd?: string;
+  /** Short text from the tool, e.g. "Claude needs your permission to use Bash". */
+  detail?: string;
+  command?: string;
+  exitCode?: number;
+  /** Terminal pane or tab it runs in, for "jump to agent". */
+  location?: TerminalLocation;
+  startedAt: string;
+  /** When the current state began. */
+  since: string;
 }
 
 export interface DeployTrack {

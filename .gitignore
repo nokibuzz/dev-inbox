@@ -6,3 +6,12 @@ dist/
 .env.*
 dev-inbox.config.json
 coverage/
+
+# Private planning notes and agent context: never published
+CLAUDE.md
+CLAUDE.local.md
+ROADMAP.md
+BRIEF.md
+KICKOFF.md
+PRODUCT.md
+.claude/

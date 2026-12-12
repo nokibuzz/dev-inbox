@@ -1,0 +1,255 @@
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { stdin, stdout } from 'node:process';
+import { Writable } from 'node:stream';
+import { createInterface, type Interface } from 'node:readline/promises';
+import { configPath, devInboxHome, type AppConfig } from '../config.js';
+import { addClaudeHooks, addCodexNotify, addStatusLine, hasClaudeHooks, hasCodexNotify, type ClaudeSettings } from '../local/install.js';
+import { featureOn } from '../features.js';
+import { argocdSource, githubSource, gitlabSource, googleCalendarSource, INTEGRATIONS, jiraSource } from '../sources/catalog.js';
+import type { SourceConfig } from '../sources/types.js';
+import { writeSecrets } from '../secrets.js';
+import { formatDoctor, runDoctor } from './doctor.js';
+import { selfCommand, splitCmd } from './setup.js';
+
+/**
+ * `dev-inbox wizard` (alias `init`): a step-by-step setup. It asks which tools you use, asks for tokens (hidden input),
+ * and writes ~/.dev-inbox/config.json plus ~/.dev-inbox/secrets.env (mode 0600).
+ * Agent settings (~/.claude, ~/.codex) change only after an explicit yes, with a backup first.
+ * Read-only: every source it sets up only reads.
+ */
+const bold = (s: string) => (stdout.isTTY ? `\x1b[1m${s}\x1b[0m` : s);
+const dim = (s: string) => (stdout.isTTY ? `\x1b[2m${s}\x1b[0m` : s);
+
+/** Output that can go quiet: tokens are typed without echo. */
+class MutableOutput extends Writable {
+  muted = false;
+  override _write(chunk: Buffer, _enc: BufferEncoding, done: () => void) {
+    const text = chunk.toString();
+    if (!this.muted) stdout.write(text);
+    else if (text.includes('\n') || text.includes('\r')) stdout.write('\n');
+    done();
+  }
+}
+
+class Prompt {
+  constructor(
+    private rl: Interface,
+    private out: MutableOutput,
+  ) {}
+  async ask(q: string, def = ''): Promise<string> {
+    const a = (await this.rl.question(`${q}${def ? dim(` [${def}]`) : ''}: `)).trim();
+    return a || def;
+  }
+  async yes(q: string, def: boolean): Promise<boolean> {
+    const a = (await this.rl.question(`${q} ${dim(def ? '[Y/n]' : '[y/N]')}: `)).trim().toLowerCase();
+    return a ? a.startsWith('y') || a.startsWith('d') : def;
+  }
+  async secret(q: string): Promise<string> {
+    stdout.write(`${q} ${dim('(hidden, Enter to skip)')}: `);
+    this.out.muted = true;
+    try {
+      return (await this.rl.question('')).trim();
+    } finally {
+      this.out.muted = false;
+    }
+  }
+  async choose(q: string, options: string[]): Promise<number[]> {
+    options.forEach((o, i) => console.log(`  ${i + 1}) ${o}`));
+    const a = await this.ask(`${q} ${dim('(numbers, comma separated, Enter to skip)')}`);
+    return [...new Set(a.split(/[\s,]+/).map(Number).filter((n) => n >= 1 && n <= options.length).map((n) => n - 1))];
+  }
+}
+
+function readJsonFile<T>(path: string): T | undefined {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8')) as T;
+  } catch {
+    return undefined;
+  }
+}
+
+function backup(path: string): string | undefined {
+  if (!existsSync(path)) return undefined;
+  const to = `${path}.bak-dev-inbox-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+  copyFileSync(path, to);
+  return to;
+}
+
+/** Atlassian publishes the cloud id of a site at /_edge/tenant_info (no auth). */
+async function fetchCloudId(siteUrl: string): Promise<string | undefined> {
+  try {
+    const res = await fetch(new URL('/_edge/tenant_info', siteUrl), { signal: AbortSignal.timeout(8000) });
+    const body = (await res.json()) as { cloudId?: string };
+    return body.cloudId;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function initCommand(args: string[] = []): Promise<number> {
+  if (!stdin.isTTY) {
+    console.error('dev-inbox wizard is interactive. Run it in a terminal.');
+    return 2;
+  }
+  // When started from the inbox (/wizard), Ink has just released stdin: take it back.
+  if (stdin.isRaw) stdin.setRawMode(false);
+  stdin.ref();
+  stdin.resume();
+  const out = new MutableOutput();
+  const rl = createInterface({ input: stdin, output: out, terminal: true });
+  const p = new Prompt(rl, out);
+  const existing = readJsonFile<Partial<AppConfig>>(configPath());
+  const sources = new Map<string, SourceConfig>((existing?.sources ?? []).map((s) => [s.id, s]));
+  const secrets: Record<string, string> = {};
+  const notes: string[] = [];
+  const signIn: string[] = [];
+
+  try {
+    console.log(`\n${bold('Dev Inbox setup')}`);
+    console.log(`Writes ${configPath().replace(homedir(), '~')} and secrets.env (mode 600). Every source is read-only.`);
+    console.log(existing ? 'A config exists. Sources you skip stay as they are.\n' : 'Skip any step with Enter. Run this again any time: dev-inbox wizard, or /wizard in the inbox.\n');
+
+    // 1. Code hosting
+    console.log(bold('1/5 Code hosting'));
+    const code = await p.choose('Which do you use?', ['GitLab', 'GitHub (experimental)']);
+    if (code.includes(0)) {
+      const url = await p.ask('GitLab URL', 'https://gitlab.com');
+      console.log(dim(`  Create a token: ${url.replace(/\/+$/, '')}/-/user_settings/personal_access_tokens  scope: read_api`));
+      const token = await p.secret('GitLab token');
+      if (token) secrets.GITLAB_TOKEN = token;
+      sources.set('gitlab', gitlabSource(url));
+    }
+    if (code.includes(1)) {
+      console.log(dim('  Create a fine-grained token: https://github.com/settings/personal-access-tokens  access: notifications, pull requests (read)'));
+      const token = await p.secret('GitHub token');
+      if (token) secrets.GITHUB_TOKEN = token;
+      sources.set('github', githubSource());
+      notes.push('GitHub support is experimental: it reads notifications only and is not tested against the real server yet.');
+    }
+
+    // 2. Issues
+    console.log(`\n${bold('2/5 Tickets')}`);
+    if (await p.yes('Do you use Jira (Atlassian cloud)?', false)) {
+      let site = await p.ask('Jira site', 'your-company.atlassian.net');
+      if (!/^https?:\/\//.test(site)) site = `https://${site}`;
+      const cloudId = (await fetchCloudId(site)) ?? (await p.ask('Cloud id (not found automatically)'));
+      if (cloudId) console.log(dim(`  cloud id: ${cloudId}`));
+      const email = await p.ask('Your Atlassian email');
+      console.log(dim('  Create an API token: https://id.atlassian.com/manage-profile/security/api-tokens'));
+      console.log(dim('  Your org admin must allow API token auth for the Rovo MCP server, or doctor shows 401.'));
+      const token = await p.secret('Atlassian API token');
+      if (email && token) secrets.ATLASSIAN_AUTH = Buffer.from(`${email}:${token}`).toString('base64');
+      const statuses = await p.ask('Status that means "waiting for my approval"', 'Awaiting Approval');
+      sources.set('jira', jiraSource({ siteUrl: site, cloudId, approvalStatuses: statuses.split(',').map((s) => s.trim()).filter(Boolean) }));
+    }
+
+    // 3. Deploys
+    console.log(`\n${bold('3/5 Deploys')}`);
+    if (await p.yes('Do you deploy with Argo CD?', false)) {
+      const url = await p.ask('Argo CD URL', 'https://argocd.your-company.com');
+      console.log(dim('  Token: argocd account generate-token (read-only account recommended)'));
+      const token = await p.secret('Argo CD token');
+      if (token) secrets.ARGOCD_TOKEN = token;
+      const search = await p.ask('Only apps whose name contains (optional, e.g. -prod)');
+      sources.set('argocd', argocdSource({ baseUrl: url, search: search || undefined }));
+    }
+
+    // 4. Calendar (OAuth), chat, cloud agents
+    console.log(`\n${bold('4/5 Calendar, chat, cloud agents')}`);
+    const oauthOn = featureOn('oauth', existing?.features);
+    if (!oauthOn) console.log(dim('  OAuth is turned off (dev-inbox feature oauth on). Google Calendar skipped.'));
+    else if (await p.yes('Do you use Google Calendar?', false)) {
+      console.log(dim('  One-time setup in Google Cloud (about 3 minutes):'));
+      console.log(dim('   1. console.cloud.google.com → pick or create a project → enable "Google Calendar MCP API"'));
+      console.log(dim('   2. Google Auth Platform → Clients → Create client → type "Desktop app"'));
+      console.log(dim('   3. Copy the client ID and client secret here. Dev Inbox asks only for read-only scopes.'));
+      console.log(dim('   Guide: https://developers.google.com/workspace/calendar/api/guides/configure-mcp-server'));
+      const clientId = await p.ask('Client ID');
+      const secret = await p.secret('Client secret');
+      if (clientId) {
+        if (secret) secrets.GOOGLE_CLIENT_SECRET = secret;
+        sources.set('calendar', googleCalendarSource(clientId));
+        if (await p.yes('Sign in now? (opens your browser)', true)) signIn.push('calendar');
+        else notes.push('Sign in later: dev-inbox login calendar');
+      }
+    }
+    for (const i of INTEGRATIONS.filter((x) => x.unavailable)) console.log(`  – ${i.label}: ${dim(i.unavailable!)}`);
+
+    // 5. Local agents
+    console.log(`\n${bold('5/5 Local agents')}`);
+    const self = selfCommand();
+    const home = homedir();
+    const claudeSettingsPath = join(home, '.claude', 'settings.json');
+    if (existsSync(join(home, '.claude'))) {
+      let settings = readJsonFile<ClaudeSettings>(claudeSettingsPath) ?? {};
+      if (existsSync(claudeSettingsPath) && !readJsonFile(claudeSettingsPath)) console.log('  ~/.claude/settings.json is not valid JSON. Skipped. Use: dev-inbox setup claude');
+      else {
+        const changed: string[] = [];
+        if (hasClaudeHooks(settings)) console.log('  ✓ Claude Code hooks already installed.');
+        else if (await p.yes('Add Dev Inbox hooks to Claude Code? (shows when an agent waits for you; hook prints nothing)', true)) {
+          const r = addClaudeHooks(settings, `${self} hook claude`);
+          settings = r.settings;
+          changed.push(`hooks: ${r.added.join(', ')}`);
+        }
+        if (!settings.statusLine && (await p.yes('Show the inbox line in the Claude Code status line?', false))) {
+          settings = addStatusLine(settings, `${self} status`).settings;
+          changed.push('statusLine');
+        }
+        if (changed.length) {
+          mkdirSync(join(home, '.claude'), { recursive: true });
+          const bak = backup(claudeSettingsPath);
+          writeFileSync(claudeSettingsPath, `${JSON.stringify(settings, null, 2)}\n`);
+          console.log(`  ✓ Updated ~/.claude/settings.json (${changed.join('; ')})${bak ? dim(`  backup: ${bak.replace(home, '~')}`) : ''}`);
+        }
+      }
+      if (await p.yes('Let Claude Code ask Dev Inbox what needs you (MCP server)?', false)) notes.push(`Run: claude mcp add --scope user dev-inbox -- ${self} mcp`);
+    } else console.log(dim('  Claude Code not found. Skipped.'));
+
+    const codexToml = join(home, '.codex', 'config.toml');
+    if (existsSync(join(home, '.codex'))) {
+      const toml = existsSync(codexToml) ? readFileSync(codexToml, 'utf8') : '';
+      if (hasCodexNotify(toml)) console.log('  ✓ Codex notify already installed.');
+      else if (await p.yes('Report Codex turns to Dev Inbox (notify in ~/.codex/config.toml)?', true)) {
+        const r = addCodexNotify(toml, [...splitCmd(self), 'hook', 'codex']);
+        if (r.conflict) console.log('  Codex already has another notify command. Left as is. See: dev-inbox setup codex');
+        else if (r.added) {
+          const bak = backup(codexToml);
+          writeFileSync(codexToml, r.toml);
+          console.log(`  ✓ Updated ~/.codex/config.toml${bak ? dim(`  backup: ${bak.replace(home, '~')}`) : ''}`);
+        }
+      }
+    } else console.log(dim('  Codex not found. Skipped.'));
+  } finally {
+    rl.close();
+  }
+
+  // Write config and secrets.
+  mkdirSync(devInboxHome(), { recursive: true, mode: 0o700 });
+  if (sources.size > 0) {
+    const config = { pollSeconds: 120, ...existing, sources: [...sources.values()] };
+    if (existsSync(configPath())) backup(configPath());
+    writeFileSync(configPath(), `${JSON.stringify(config, null, 2)}\n`);
+    if (Object.keys(secrets).length) writeSecrets(secrets);
+    console.log(`\n✓ Saved ${configPath().replace(homedir(), '~')} (${[...sources.keys()].join(', ')})`);
+  } else console.log('\nNo sources chosen. The inbox keeps SYNTHETIC demo data; local agents still work.');
+  for (const n of notes) console.log(`• ${n}`);
+  for (const id of signIn) {
+    console.log(`\n${bold(`Sign in: ${id}`)}`);
+    const { loginCommand } = await import('./login.js');
+    if ((await loginCommand([id])) !== 0) console.log(`Try again later: dev-inbox login ${id}`);
+  }
+
+  console.log(`\n${bold('Checking…')}`);
+  const checks = await runDoctor({ offline: args.includes('--no-check') });
+  console.log(formatDoctor(checks, stdout.isTTY));
+
+  console.log(`\n${bold('How to use')}
+  dev-inbox                  open the inbox (j/k move, Enter open, x done, s snooze, f focus, ? help)
+  dev-inbox run -- npm test  run a long command; the inbox tells you when it fails
+  dev-inbox status           one line for tmux or a prompt
+  dev-inbox doctor           check what works and what is off
+  dev-inbox demo             a 1-minute preview with fake agents`);
+  return 0;
+}

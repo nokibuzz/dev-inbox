@@ -1,7 +1,13 @@
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { CustomAction } from './actions.js';
+import type { Automation } from './automations.js';
+import type { ThemeConfig } from './ui/theme.js';
+import { featureEnv, featureOn, type FeatureFlags } from './features.js';
+import { hasTokens } from './mcp/oauth.js';
 import type { Identity } from './core/people.js';
 import type { DeclarativeCall } from './sources/declarative.js';
 import type { SourceConfig } from './sources/types.js';
@@ -16,17 +22,35 @@ export interface AppConfig {
   people?: Identity[];
   /** SQLite state file. Default: ~/.dev-inbox/state.db, or state-synthetic.db for synthetic data. */
   statePath?: string;
+  /** Desktop notification when a card enters "needs you now". Default true. */
+  notifications?: boolean;
+  /** Your commands to run when a card appears; see src/automations.ts. Opt-in. */
+  automations?: Automation[];
+  /** Length of a focus block in minutes. Default 50. */
+  focusMinutes?: number;
+  /** Sources left out at load time, with the reason (e.g. a missing token). The feature is off, not broken. */
+  disabled?: { id: string; reason: string }[];
+  /** The config file that was loaded, if any. */
+  path?: string;
+  /** Feature flags, e.g. { "oauth": false }. See src/features.ts. */
+  features?: FeatureFlags;
+  /** "default", "ocean", "solarized", "dracula", "mono", or { "base": "ocean", "now": "#ff5555" }. */
+  theme?: ThemeConfig;
+  /** Rebind keys: { "n": "move-down", "j": null, "G": "action:Grafana" }. See src/ui/keys.ts. */
+  keys?: Record<string, string | null>;
+  /** Your commands in the command palette (`:`). See src/actions.ts. */
+  actions?: CustomAction[];
 }
 
 /**
- * Google Calendar `list_events` read through the declarative adapter: the whole calendar source is config.
- * The same spec works against the real Google Calendar MCP server once auth is set up.
+ * Google Calendar MCP `list_events` (https://calendarmcp.googleapis.com/mcp/v1) through the declarative adapter:
+ * the whole calendar source is config. Times are local and without offset, as the tool expects.
  */
 export const GOOGLE_CALENDAR_CALLS: DeclarativeCall[] = [
   {
     tool: 'list_events',
-    args: { calendarId: 'primary', timeMin: '{todayStart}', timeMax: '{todayEnd}' },
-    items: 'items',
+    args: { calendarId: 'primary', startTime: '{todayStartLocal}', endTime: '{todayEndLocal}', orderBy: 'startTime', pageSize: 50 },
+    items: 'events',
     kind: 'meeting',
     map: {
       id: '{id}',
@@ -34,7 +58,7 @@ export const GOOGLE_CALENDAR_CALLS: DeclarativeCall[] = [
       url: '{htmlLink}',
       createdAt: '{start.dateTime}',
       status: '{status}',
-      meeting: { start: '{start.dateTime}', end: '{end.dateTime}', attendees: '{attendees[].displayName}', agenda: '{description}' },
+      meeting: { start: '{start.dateTime}', end: '{end.dateTime}', attendees: '{attendees[].email}', agenda: '{description}' },
     },
     skipStatus: ['cancelled'],
   },
@@ -64,24 +88,65 @@ export function defaultConfig(): AppConfig {
 }
 
 /**
- * Optional JSON config file; see docs/config.example.json. Its `sources` replace the synthetic ones.
- * Secrets: use `${ENV_VAR}` placeholders, expanded from the environment, never literal tokens.
+ * JSON config: --config file, else ~/.dev-inbox/config.json (written by `dev-inbox init`), else synthetic.
+ * Its `sources` replace the synthetic ones. Secrets: `${ENV_VAR}` placeholders, read from the environment
+ * or ~/.dev-inbox/secrets.env, never literal tokens. A source whose secret is missing is disabled, not fatal.
  */
-export async function loadConfig(path?: string): Promise<AppConfig> {
+export async function loadConfig(path?: string, opts: { demo?: boolean } = {}): Promise<AppConfig> {
   const base = defaultConfig();
-  if (!path) return base;
-  const file = JSON.parse(await readFile(path, 'utf8')) as Partial<AppConfig>;
-  // Placeholders are expanded only for enabled sources, so a disabled one needs no secrets.
-  const sources = (file.sources ?? base.sources).filter((s) => s.enabled !== false).map((s) => expandEnv(s) as SourceConfig);
-  return { ...base, synthetic: false, ...file, sources };
+  if (opts.demo) return base;
+  const file = path ?? (existsSync(configPath()) ? configPath() : undefined);
+  if (!file) return base;
+  return fromFile(file, base);
 }
+
+async function fromFile(file: string, base: AppConfig): Promise<AppConfig> {
+  const { loadSecrets } = await import('./secrets.js');
+  loadSecrets();
+  const parsed = JSON.parse(await readFile(file, 'utf8')) as Partial<AppConfig>;
+  // A config without "sources" keeps the synthetic ones and only changes settings (e.g. feature flags).
+  if (!parsed.sources) return { ...base, ...parsed, synthetic: true, sources: base.sources, path: file };
+  const disabled: { id: string; reason: string }[] = [];
+  const sources: SourceConfig[] = [];
+  for (const s of parsed.sources ?? []) {
+    if (s.enabled === false) {
+      disabled.push({ id: s.id, reason: 'disabled in config' });
+      continue;
+    }
+    // Placeholders are expanded only for enabled sources, so a disabled one needs no secrets.
+    const oauth = s.server.transport === 'http' && s.server.oauth;
+    const missing = missingEnv(s);
+    if (oauth && !featureOn('oauth', parsed.features)) disabled.push({ id: s.id, reason: `OAuth feature off (features.oauth or ${featureEnv('oauth')})` });
+    else if (missing.length) disabled.push({ id: s.id, reason: `${missing.join(', ')} not set` });
+    else if (oauth && !hasTokens(s.id)) disabled.push({ id: s.id, reason: `not signed in: run dev-inbox login ${s.id}` });
+    else sources.push(expandEnv(s) as SourceConfig);
+  }
+  return { ...base, synthetic: false, ...parsed, sources, disabled, path: file };
+}
+
+export const configPath = () => join(devInboxHome(), 'config.json');
+
+export function missingEnv(value: unknown): string[] {
+  const names = new Set<string>();
+  JSON.stringify(value ?? null).replace(/\$\{(\w+)\}/g, (_m, name: string) => {
+    if (!process.env[name]) names.add(name);
+    return '';
+  });
+  return [...names];
+}
+
+export const devInboxHome = () => process.env.DEV_INBOX_HOME ?? join(homedir(), '.dev-inbox');
+
+/** Local sessions (agents, `run` jobs) and focus are real in every mode, so they share one file. */
+export const localPath = () => join(devInboxHome(), 'local.db');
 
 /** Synthetic and real state never mix: a demo must not hide real cards, or the other way round. */
 export function statePath(config: AppConfig): string {
   if (config.statePath) return config.statePath;
-  const home = process.env.DEV_INBOX_HOME ?? join(homedir(), '.dev-inbox');
-  return join(home, config.synthetic ? 'state-synthetic.db' : 'state.db');
+  return join(devInboxHome(), config.synthetic ? 'state-synthetic.db' : 'state.db');
 }
+
+export const expandEnvValue = (value: unknown) => expandEnv(value);
 
 function expandEnv(value: unknown): unknown {
   if (typeof value === 'string') {

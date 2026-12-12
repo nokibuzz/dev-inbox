@@ -1,85 +1,314 @@
 # Dev Inbox
 
-A terminal inbox for developers. It answers three questions: **who is waiting on me**, **did something of
-mine break** (including after merge: pipeline, Argo CD sync and health), and **what is my day**. It reads
-GitLab, Jira, Argo CD and your calendar through **MCP** and ranks everything into *needs you now*, *today*
-and *digest*, with a one-sentence reason for every item.
+**A terminal inbox for developers and their coding agents.**
 
-Dev Inbox is an **MCP host**: it uses the official GitLab, Atlassian, Argo CD and Google Calendar MCP servers
-instead of writing its own connectors. Any other MCP server can become a source with config only.
+Dev Inbox answers three questions, all in one place:
 
-> **Status: milestone 2 of 6, in progress.** All data is **synthetic**: local MCP servers that use the
-> official tool names. Ranking is tier 0 only (rules, no model). Nothing has been tried against a real
-> GitLab, Jira or calendar yet.
+1. **Who is waiting on me?** Colleagues who wait for your review or approval, *and* your Claude Code or Codex
+   sessions that wait for your permission.
+2. **Did something of mine break?** Your pipeline, your merge after it reached `main`, the Argo CD app that runs
+   your commit, and the long command you started an hour ago.
+3. **What is my day?** Today's meetings, with the MRs and tickets you should look at before each one.
 
-## Quick start
+It reads GitLab, Jira, Argo CD and Google Calendar through their official **MCP** servers, merges related
+notifications into one card, and sorts every card into **needs you now**, **today** or **digest**. Every card
+says *why* in one sentence: "Marko P has been waiting 26h for your review".
+
+```
+Dev Inbox  gitlab 11 · jira 3 · calendar 1 · argocd 1 calls · 38 items → 23 cards · 10:00
+
+11:00–11:45 PAY-101 refund idempotency: design review · 3 people · prep: acme/payments-api!10
+◐ Claude Code · payments-api waiting for permission 2m · Claude needs your permission to use Bash
+✗ `npm test` failed 1m
+
+NEEDS YOU NOW (8)
+› AGENT   Claude Code in payments-api needs your permission (2m)    payments-api
+  JOB     `npm test` failed (exit 1) after 4m                       npm test
+  DEPLOY  payments-api-prod is Degraded after your deploy           PAY-99: Cache exchange rates for 60 seconds
+  CI      Your pipeline failed on dev.user/pay-102-retry-kafka      PAY-102: Retry Kafka producer on transient… +3
+  REVIEW  Marko P has been waiting 26h for your review              PAY-101: Add idempotency key to refund…
+TODAY (7)
+  MR      Your MR has merge conflicts                               WEB-210: Fix flaky checkout e2e test +1
+  DEPLOY  Not deployed 1h after the pipeline passed                 AUTH-30: Upgrade the JWT library
+```
+
+> **Status: work in progress, not released.** The GitLab, Jira, Argo CD and calendar data in the demo is
+> **synthetic**: local MCP servers that use the official tool names. Local agents, jobs, focus and the CLI are
+> real. Real servers are not tested yet (see [Sources](#sources)). Ranking uses rules only, no model yet.
+
+## Try it in one minute
+
+Needs Node.js 22 or newer.
 
 ```bash
-npm install
-npm run dev                 # TUI against synthetic GitLab, Jira, calendar and Argo CD MCP servers
-npm run dev:once            # one poll, the triaged view as JSON
-DEV_INBOX_NOW=2026-12-09T09:00:00Z npm run dev   # fixed clock: the same view every run
-npm test
+git clone https://github.com/nokibuzz/dev-inbox.git && cd dev-inbox
+npm install && npm run build
+node dist/cli.js demo
 ```
 
-Keys: `j`/`k` move, `o` open in browser, `x` done (until it changes), `s` snooze 2h, `S` snooze until
-tomorrow 09:00, `h` show what is hidden and why (`u` restores), `d` show digest, `r` refresh, `q` quit.
+`demo` runs a scripted 40-second story with **synthetic** data in a temporary folder:
 
-State lives in `~/.dev-inbox/` (`state-synthetic.db` for the demo). Nothing is written back to GitLab or Jira.
+1. Two Claude Code sessions start.
+2. One of them asks for permission. You get a desktop notification and a card in *needs you now*.
+3. `npm test` fails.
+4. The other session finishes.
+5. Focus starts.
 
-## How it works
+Your real inbox is not touched.
+
+The plain inbox with demo data: `node dist/cli.js --demo` (add `DEV_INBOX_NOW=2026-12-09T09:00:00Z` for the
+same view every run).
+
+## Set it up for real
+
+```bash
+node dist/cli.js wizard    # step by step: sources, tokens, agent hooks (also /wizard inside the inbox)
+node dist/cli.js doctor    # what works (✓), what to fix (✗), what is off (–)
+node dist/cli.js           # the inbox
+```
+
+The first time you open the inbox, a short **guide** walks you through it: what Dev Inbox watches, the three
+groups, how to clear cards, your agents, focus, and the commands. Press `s` to skip it. Type `/guide` in the
+inbox (or run `dev-inbox guide`) to see it again.
+
+The `wizard` asks which tools you use. It shows where to create each token, reads tokens without echo, and
+writes:
+
+- `~/.dev-inbox/config.json`: your sources and settings. No secrets.
+- `~/.dev-inbox/secrets.env` (mode 600): tokens. The config refers to them as `${GITLAB_TOKEN}`.
+
+The wizard changes `~/.claude/settings.json` (hooks, status line) and `~/.codex/config.toml` (`notify`) only after you
+say yes, and it makes a backup first. A source with a missing token is turned off, not fatal. The inbox and
+`doctor` say which feature is off and why.
 
 ```
-GitLab MCP ─┐                                   ┌─ NEEDS YOU NOW  "marko.p has been waiting 26h for your review"
-Jira MCP ───┼─► adapters ─► items ─► correlate ─┼─ TODAY          "Your MR has merge conflicts"
-Calendar ───┘   (code or    (one    (keys →     └─ DIGEST         "jelena.s mentioned you"
-MCP             config)     model)   cards) ─► tier-0 rules, first match wins, every verdict has a reason
+Dev Inbox doctor
+  ✓ node             v22.23.2
+  ✓ config           ~/.dev-inbox/config.json
+  ✓ oauth            on (default) · off: dev-inbox feature oauth off
+  ✓ gitlab           connected · 4/4 tools · 260 ms
+  ✗ jira             ATLASSIAN_AUTH not set · assigned tickets and approvals off
+  – google-calendar  not set up · meeting strip and meeting prep off
+  ✓ claude hooks     agent status on
+  – codex notify     not installed · Codex status off
 ```
 
-- **Adapters** decide every tool call in code and batch them in parallel. No model pages through a source.
-  One poll is 16 tool calls across four sources.
-- **Correlation** merges a red pipeline, its MR, the GitLab to-do and the Jira ticket into one card,
-  through shared keys (`PAY-102`, the branch, the MR).
-- **Meetings** link to related cards for prep, for example a design review that mentions PAY-101.
-- **Deploy follow-through**: each of my merges from the last 24h is followed to the pipeline on `main` and
-  to the Argo CD app that runs that commit (matched by image tag or sync revision). "payments-api-prod is
-  Degraded after your deploy" lands in *needs you now*; "Deployed and healthy" goes to the digest.
-- **Done means done until it changes.** If a card changes after you mark it done, it comes back marked `↺`.
+## Features
 
-## Adding a source without code
+### Triage
 
-A `declarative` source maps any MCP tool's JSON to inbox items. The calendar source is defined this way:
+- **One card per change.** A red pipeline, its MR, the GitLab to-do and the Jira ticket share keys
+  (`PAY-102`, the branch, the MR), so they become one card with `+3` linked items.
+- **A reason on every card,** from ordered rules: first match wins, and each verdict names its rule.
+- **Done means "done until it changes".** `x` hides a card. If anything in it changes, it comes back
+  marked `↺`.
+- **Snooze for a time or until something happens** (`s`, `S`, `e`). With `e` the card comes back when its
+  status changes (the pipeline finished, a reviewer appeared), when it needs you now, or after your next meeting.
+- **Nothing disappears silently.** `h` lists every hidden card and why it is hidden.
+
+### Deploy follow-through
+
+Each of your merges from the last 24 hours is followed to the pipeline on `main` and to the Argo CD app that
+runs the commit (matched by image tag or sync revision):
+
+- "Pipeline on main failed after you merged OPS-70" goes to *needs you now*.
+- "payments-api-prod is Degraded after your deploy" goes to *needs you now*.
+- "Not deployed 1h after the pipeline passed" goes to *today*.
+- "Deployed and healthy" goes to the *digest*.
+
+### Your coding agents and long commands
+
+- **Claude Code and Codex report their state** through hooks: working, waiting for you, or done. A session
+  that needs your permission is a *needs you now* card, like a blocked colleague. The hooks print nothing,
+  always exit 0, and never store your prompt.
+- **`run -- <command>`** runs any command as usual and reports it. If it fails, you get a card.
+- **Jump to the agent.** `g` on an agent or job card (or `dev-inbox jump` from anywhere) brings its terminal
+  pane to the front. This works with tmux panes, iTerm2 sessions, WezTerm panes, kitty windows (remote control
+  on) and VS Code windows. Other terminals only get the app activated.
+
+### Focus
+
+`f` starts a 50-minute block that ends 5 minutes before your next meeting. During it, only *needs you now*
+gets through. Afterwards, "arrived while you focused" shows what came in. `dev-inbox focus 25` starts a block
+from any terminal.
+
+### Scriptable
+
+```bash
+dev-inbox wait agent payments-api && say "Claude needs you"   # blocks until the agent stops working
+dev-inbox wait job --timeout 30m || notify-send "tests failed"  # exit 1 if the job failed, 124 on timeout
+dev-inbox wait card OPS-70 --rule deploy-healthy                # until your deploy is healthy
+dev-inbox events | jq -c 'select(.type == "card.added" and .bucket == "now")'   # JSON lines
+dev-inbox status                    # ▲6 now · 7 today · ◐ 1 agent waiting · focus 32m
+```
+
+- **MCP server** (`dev-inbox mcp`): your agents can ask what needs you (`get_inbox`, `get_card`) and report
+  their own state (`report_status`). Answers are short summaries with links.
+- **Status line** for the Claude Code statusline, tmux or starship. It reads a snapshot, so it never calls a server.
+- **tmux:** `dev-inbox setup tmux` prints a status line, `prefix J` to jump to the waiting agent, and
+  `prefix I` to open the inbox in a popup.
+
+### Make it yours
+
+- **Command palette** (`:`): every action and your own commands, with type-to-filter.
+- **Your commands** run on the selected card. They are argv arrays, never run in a shell.
+- **Keys:** rebind any key, or unbind it with `null`.
+- **Themes:** `default`, `ocean`, `solarized`, `dracula`, `mono`, or your own colors. `NO_COLOR` is respected.
+- **Automations:** run a command when a card appears, for example `say` when a deploy goes unhealthy.
+- **Desktop notifications** for new *needs you now* cards (`"notifications": false` to turn them off).
+
+```json
+{
+  "theme": { "base": "ocean", "now": "#ff5555" },
+  "keys": { "G": "action:Grafana", "S": null },
+  "actions": [
+    { "name": "Grafana", "run": ["open", "https://grafana.example.com/d/apps?var-app={project}"], "when": "kind:deploy" },
+    { "name": "Open in VS Code", "run": ["code", "{cwd}"], "when": "kind:agent" }
+  ],
+  "automations": [{ "on": "rule:deploy-unhealthy", "run": ["say", "Deploy is unhealthy"] }]
+}
+```
+
+Placeholders `{url}` `{ref}` `{title}` `{project}` `{id}` `{cwd}` are replaced inside arguments. The same data
+is in `DEV_INBOX_*` environment variables.
+
+## Keys
+
+| Key | Action | Key | Action |
+|---|---|---|---|
+| `j` / `k` | move | `h` | hidden cards and why (`u` restores) |
+| `o`, `Enter` | open link (agent cards: jump) | `d` | show or hide the digest |
+| `g` | jump to the agent's terminal | `f` | focus on / off |
+| `x` | done until it changes | `/` | filter by text |
+| `s` / `S` | snooze 2h / until tomorrow 09:00 | `:` | command palette |
+| `e` | snooze until something happens | `y` | copy link or ref |
+| `r` | poll now | `?` | all keys, including yours |
+| `/guide` | the guide again | `/wizard` | setup wizard (returns to the inbox) |
+
+## Sources
+
+| Source | How | Status |
+|---|---|---|
+| GitLab | Official GitLab MCP server (`/api/v4/mcp`), personal access token | Built, **not tested on a real server** |
+| Jira | Atlassian Rovo MCP server, API token (your admin must allow it) | Built, **not tested on a real server** |
+| Argo CD | `argocd-mcp` (read-only mode), API token | Built, **not tested on a real server** |
+| Google Calendar | Official Calendar MCP server, OAuth (your own Google Cloud client, read-only scopes) | Built, tested against a fake OAuth server only |
+| GitHub | Official GitHub MCP server, notifications only | Experimental |
+| Claude Code, Codex | Hooks / `notify`, local | Working |
+| Outlook, Teams | OAuth is ready; needs a Microsoft MCP server (maybe an M365 Copilot licence) | Not available yet |
+| Codex Cloud | `codex cloud` is experimental, no stable task status | Planned |
+| Anything else | `declarative` source: map any MCP tool's JSON with config only | Working |
+
+**OAuth is behind a feature flag,** on by default. `dev-inbox login <source>` is the only step that opens a
+browser. Polling refreshes tokens without a browser. If OAuth causes trouble, switch it off: only the OAuth
+sources stop, and the rest keeps working.
+
+```bash
+dev-inbox feature oauth off            # saved in config.json
+DEV_INBOX_FEATURE_OAUTH=off dev-inbox  # this run only (the environment wins)
+```
+
+### A source without code
+
+The calendar source is only config. Any MCP server can become a source the same way:
 
 ```json
 {
   "id": "calendar",
   "type": "declarative",
-  "server": { "transport": "http", "url": "https://…" },
+  "server": { "transport": "http", "url": "https://calendarmcp.googleapis.com/mcp/v1", "oauth": { "clientId": "…", "clientSecret": "${GOOGLE_CLIENT_SECRET}" } },
   "options": {
     "calls": [{
       "tool": "list_events",
-      "args": { "calendarId": "primary", "timeMin": "{todayStart}", "timeMax": "{todayEnd}" },
-      "items": "items",
+      "args": { "calendarId": "primary", "startTime": "{todayStartLocal}", "endTime": "{todayEndLocal}" },
+      "items": "events",
       "kind": "meeting",
       "map": {
         "id": "{id}", "title": "{summary}", "url": "{htmlLink}", "createdAt": "{start.dateTime}",
-        "meeting": { "start": "{start.dateTime}", "end": "{end.dateTime}", "attendees": "{attendees[].displayName}", "agenda": "{description}" }
+        "meeting": { "start": "{start.dateTime}", "end": "{end.dateTime}", "attendees": "{attendees[].email}", "agenda": "{description}" }
       }
     }]
   }
 }
 ```
 
-Run with `npm run dev -- --config my-config.json`. See [docs/config.example.json](docs/config.example.json)
-(untested against real servers). Secrets go in `${ENV_VAR}` placeholders, never in the file.
+## Privacy and safety
+
+- **Read-only.** Dev Inbox never writes to GitLab, Jira, Argo CD or your calendar. `x` and snooze change only
+  local state. The calendar OAuth asks for read-only scopes only.
+- **Secrets stay local:** `secrets.env` and `oauth/*.json` have mode 600. The config holds only `${NAME}`
+  references. `doctor` warns when the files can be read by other users.
+- **Agent hooks** print nothing, always exit 0, never store your prompt, and clip messages to 140 characters.
+- **Your commands** (actions, automations) are argv arrays without a shell. Card text cannot become a command.
+- **No telemetry.** Network calls go only to the sources you configure.
+- **Demo data is labeled.** The header says `SYNTHETIC SOURCES` whenever any source is synthetic.
+
+## How it works
+
+```
+GitLab MCP ──┐                                     ┌─ NEEDS YOU NOW  "Marko P has been waiting 26h for your review"
+Jira MCP ────┤                                     │
+Argo CD MCP ─┼─► adapters ─► items ─► correlate ──┼─ TODAY          "Your MR has merge conflicts"
+Calendar MCP ┤   (code or    (one     (shared      │
+agent hooks ─┘    config)    model)    keys)       └─ DIGEST         "Deployed and healthy"
+                                         └─► rules: first match wins, every verdict has a reason
+```
+
+- **Dev Inbox is an MCP host.** It uses the vendors' official MCP servers instead of writing its own connectors.
+- **Adapters decide every tool call in code** and run them in parallel. No model pages through a source.
+  One poll of the demo is 16 tool calls across four sources.
+- **Local first:** state, sessions and snapshots live in SQLite through Node's built-in `node:sqlite`, so there
+  is no native dependency.
+
+Design decisions are in [docs/adr](docs/adr).
+
+## Command line
+
+| Command | What it does |
+|---|---|
+| `dev-inbox` | The inbox. `--demo` for synthetic data, `--once` for one JSON poll |
+| `wizard` (or `init`) / `doctor` | Setup wizard / health check |
+| `guide` | The inbox with the guide open |
+| `demo` | 40-second scripted preview |
+| `run -- <cmd>` | Run a command and report it |
+| `wait <agent\|job\|card>` | Block until it happens |
+| `events` | Stream changes as JSON lines (`--text` for people) |
+| `jump [match]` | Bring an agent's terminal to the front |
+| `status` | One line for status bars |
+| `focus [min\|off]` | Start or stop focus |
+| `poll` | One headless poll (cron, launchd) |
+| `mcp` | MCP server for your agents |
+| `login` / `logout <source>` | OAuth sign-in |
+| `feature [name] [on\|off]` | Feature flags |
+| `setup <claude\|codex\|mcp\|statusline\|tmux>` | Print a snippet to add (edits nothing) |
+| `hook <claude\|codex>` | Called by agent hooks |
+
+## Development
+
+```bash
+npm run dev          # TUI from source (tsx)
+npm test             # vitest, with TZ=Europe/Belgrade
+npm run typecheck
+npm run build
+```
+
+`DEV_INBOX_HOME` moves all state to another folder. `DEV_INBOX_NOW` pins the clock. `DEV_INBOX_SEED` changes
+the synthetic data.
 
 ## Roadmap
 
-1. ✅ Ink skeleton, MCP client, synthetic GitLab
-2. ✅ Adapters (code and declarative), Jira and calendar, correlation into cards, tier-0 rules, local state
-3. ◐ Deploy follow-through: merge → pipeline → Argo CD ✅ · next: post-deploy health (Bootscope), snooze until an event
-4. Tier-1 classification and summaries (Claude Haiku 5.5, optional local model), opt-in actions, feedback → rules
-5. Calendar-aware focus mode, standup summary, MCP server mode, `dev-inbox status` for status lines
-6. Labeling tool, paired eval, GIF, `npx` release
+- ✅ MCP host, adapters (code and declarative), correlation, rules, local state
+- ✅ Deploy follow-through (merge → pipeline → Argo CD)
+- ✅ Agents and jobs, focus, status line, MCP server
+- ✅ Setup wizard, first-run guide, doctor, OAuth (feature flag), jump, wait/events, snooze until an event, palette,
+  keys, themes
+- Next: test against real GitLab, Jira, Argo CD and Google Calendar
+- Post-deploy health (error counts in logs after a deploy)
+- Model tier 1: summaries and classification (Claude Haiku, optional local model), feedback → rules
+- Standup summary and morning brief
+- Paired eval with published numbers, GIF, `npx` release
+- Later, as its own project: a terminal app with the inbox and agent status built in
 
-Decisions: [docs/adr](docs/adr).
+## License
+
+[Apache-2.0](LICENSE)

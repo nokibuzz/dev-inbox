@@ -6,7 +6,8 @@ import type { SourceAdapter, SourceConfig } from './types.js';
  * A source defined only in config: which MCP tools to call and how their JSON maps to items.
  * This is how any MCP server (calendar, chat, mail, an internal tool) becomes a source without code.
  *
- * Args may use {now}, {todayStart}, {todayEnd} (local day, ISO-8601).
+ * Args may use {now}, {todayStart}, {todayEnd} (local day, ISO-8601 in UTC), and {todayStartLocal},
+ * {todayEndLocal} (local wall time without offset, e.g. 2026-12-09T00:00:00).
  * Map values are templates over one result item: "{summary}", "{start.dateTime}", "{attendees[].email}".
  */
 export interface DeclarativeCall {
@@ -39,7 +40,8 @@ function dayBounds(now: Date) {
   start.setHours(0, 0, 0, 0);
   const end = new Date(start);
   end.setDate(end.getDate() + 1);
-  return { now: now.toISOString(), todayStart: start.toISOString(), todayEnd: end.toISOString() };
+  const local = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 19);
+  return { now: now.toISOString(), todayStart: start.toISOString(), todayEnd: end.toISOString(), todayStartLocal: local(start), todayEndLocal: local(end) };
 }
 
 export function createDeclarativeAdapter(config: SourceConfig): SourceAdapter {

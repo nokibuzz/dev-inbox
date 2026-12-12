@@ -10,8 +10,16 @@ export interface CardState {
   cardId: string;
   keys: string[];
   action: 'done' | 'snoozed';
-  /** For snoozed: ISO time it comes back. */
+  /** For snoozed: ISO time it comes back (for event snoozes: the latest it comes back). */
   until?: string;
+  /**
+   * Snooze until something happens instead of a time:
+   * "status": the card's rule changes (pipeline finished, deploy went healthy, agent stopped waiting…);
+   * "now": the card needs you now.
+   */
+  untilEvent?: 'status' | 'now';
+  /** The rule when the user snoozed, for untilEvent "status". */
+  ruleId?: string;
   /** What the card looked like when the user acted. */
   fingerprint: string;
   at: string;
@@ -66,6 +74,15 @@ export function applyState(t: Triage, states: CardState[], now: Date): Visible {
       return false;
     }
     const active = !!state.until && new Date(state.until) > now;
+    if (state.untilEvent && active) {
+      const happened = state.untilEvent === 'now' ? card.verdict.bucket === 'now' : card.verdict.ruleId !== state.ruleId;
+      if (happened) {
+        resurfaced.add(card.id);
+        return true;
+      }
+      hidden.push({ card, state, why: state.untilEvent === 'now' ? 'until it needs you now' : `until "${card.verdict.reason}" changes` });
+      return false;
+    }
     // A snoozed card still breaks through if it changed and became urgent.
     if (active && !(changed && card.verdict.bucket === 'now')) {
       hidden.push({ card, state, why: `snoozed until ${clock(state.until!)}` });
@@ -80,6 +97,11 @@ export function applyState(t: Triage, states: CardState[], now: Date): Visible {
     hidden,
     resurfaced,
   };
+}
+
+/** An event snooze: back when the event happens, or after `maxDays` at the latest, so nothing hides forever. */
+export function snoozeUntilEvent(card: Card, event: 'status' | 'now', now: Date, maxDays = 3): CardState {
+  return { ...stateFor(card, 'snoozed', now, new Date(now.getTime() + maxDays * 86_400_000)), untilEvent: event, ruleId: card.verdict.ruleId };
 }
 
 /** Snooze presets: a couple of hours, or tomorrow morning. */

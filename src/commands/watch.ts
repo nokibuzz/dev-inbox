@@ -1,0 +1,188 @@
+import { basename } from 'node:path';
+import type { AppConfig } from '../config.js';
+import type { Bucket } from '../core/rules.js';
+import { triage, type Card } from '../core/triage.js';
+import { isLive, sessionItems, where, type SessionRow } from '../local/sessions.js';
+import { connectSources, pollAll, type PollResult } from '../sources/runner.js';
+import { applyState, type Visible } from '../store/state.js';
+import { openLocal, openState } from './common.js';
+
+/**
+ * `dev-inbox events` and `dev-inbox wait`: the inbox as a stream, for scripts and agents.
+ * Local sessions are read every 2 s (no network). Sources are polled every pollSeconds, only when needed.
+ */
+export interface Tick {
+  at: Date;
+  sessions: SessionRow[];
+  view?: Visible;
+}
+
+export async function* watch(config: AppConfig, opts: { now: () => Date; withSources: boolean; localMs?: number; signal?: AbortSignal }): AsyncGenerator<Tick> {
+  const local = await openLocal();
+  const state = opts.withSources ? await openState(config) : undefined;
+  const { sources } = opts.withSources ? await connectSources(config.sources) : { sources: [] };
+  let result: PollResult | undefined;
+  let polledAt = 0;
+  try {
+    while (!opts.signal?.aborted) {
+      const at = opts.now();
+      if (opts.withSources && Date.now() - polledAt >= config.pollSeconds * 1000) {
+        result = await pollAll(sources, at);
+        polledAt = Date.now();
+      }
+      const sessions = local.sessions().filter((s) => isLive(s, at));
+      const view =
+        opts.withSources && result && state
+          ? applyState(triage([...result.items, ...sessionItems(sessions)], at, undefined, { ...config.rules, people: config.people }), state.list(), at)
+          : undefined;
+      yield { at, sessions, view };
+      await new Promise((r) => setTimeout(r, opts.localMs ?? 2000));
+    }
+  } finally {
+    local.close();
+    state?.close();
+    await Promise.allSettled(sources.map((s) => s.conn.close()));
+  }
+}
+
+const cardsOf = (view: Visible) => (['now', 'today', 'digest'] as const).flatMap((bucket) => view.buckets[bucket].map((card) => ({ card, bucket })));
+
+export const cardMatches = (card: Card, q: string) => [card.title, card.verdict.reason, card.lead.ref, card.id, ...card.keys].some((t) => t?.toLowerCase().includes(q.toLowerCase()));
+export const sessionMatches = (s: SessionRow, q: string) => [s.id, s.tool, s.title, s.command, s.cwd ? basename(s.cwd) : undefined].some((t) => t?.toLowerCase().includes(q.toLowerCase()));
+
+export type InboxEvent =
+  | { type: 'session'; id: string; kind: string; tool: string; where: string; state: string; waitingFor?: string; detail?: string; exitCode?: number; at: string }
+  | { type: 'session.end'; id: string; at: string }
+  | { type: 'card.added' | 'card.changed'; id: string; bucket: Bucket; rule: string; reason: string; title: string; ref?: string; url?: string; at: string }
+  | { type: 'card.removed'; id: string; title: string; at: string };
+
+/** What changed between two ticks. Pure, so it is easy to test. */
+export function diffTicks(prev: Tick | undefined, next: Tick): InboxEvent[] {
+  const at = next.at.toISOString();
+  const events: InboxEvent[] = [];
+  const before = new Map((prev?.sessions ?? []).map((s) => [s.id, s]));
+  for (const s of next.sessions) {
+    const p = before.get(s.id);
+    if (!p || p.state !== s.state || p.waitingFor !== s.waitingFor) {
+      events.push({ type: 'session', id: s.id, kind: s.kind, tool: s.tool, where: s.kind === 'job' ? (s.command ?? s.title) : where(s), state: s.state, waitingFor: s.waitingFor, detail: s.detail, exitCode: s.exitCode, at });
+    }
+    before.delete(s.id);
+  }
+  if (prev) for (const id of before.keys()) events.push({ type: 'session.end', id, at });
+
+  // Without a previous view (first tick, or sources just answered), every card counts as added.
+  if (next.view) {
+    const old = new Map(cardsOf(prev?.view ?? { buckets: { now: [], today: [], digest: [] } } as unknown as Visible).map((c) => [c.card.id, c]));
+    for (const { card, bucket } of cardsOf(next.view)) {
+      const o = old.get(card.id);
+      const body = { id: card.id, bucket, rule: card.verdict.ruleId, reason: card.verdict.reason, title: card.title, ref: card.lead.ref, url: card.lead.url, at };
+      if (!o) events.push({ type: 'card.added', ...body });
+      else if (o.bucket !== bucket || o.card.verdict.ruleId !== card.verdict.ruleId) events.push({ type: 'card.changed', ...body });
+      old.delete(card.id);
+    }
+    for (const { card } of old.values()) events.push({ type: 'card.removed', id: card.id, title: card.title, at });
+  }
+  return events;
+}
+
+export function parseDuration(text: string | undefined): number | undefined {
+  if (!text) return undefined;
+  const m = /^(\d+(?:\.\d+)?)(s|m|h)?$/.exec(text.trim());
+  if (!m) return undefined;
+  return Number(m[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[(m[2] ?? 's') as 's' | 'm' | 'h'];
+}
+
+export function formatEvent(e: InboxEvent): string {
+  const time = e.at.slice(11, 16);
+  switch (e.type) {
+    case 'session':
+      return `${time} ${e.kind} ${e.tool} · ${e.where}: ${e.state}${e.waitingFor ? ` for ${e.waitingFor}` : ''}${e.exitCode !== undefined ? ` (exit ${e.exitCode})` : ''}`;
+    case 'session.end':
+      return `${time} session ended ${e.id}`;
+    case 'card.removed':
+      return `${time} gone: ${e.title}`;
+    default:
+      return `${time} ${e.type === 'card.added' ? 'new' : 'now'} ${e.bucket.toUpperCase()}: ${e.reason} · ${e.title}`;
+  }
+}
+
+export async function eventsCommand(config: AppConfig, args: string[], now: () => Date): Promise<number> {
+  const text = args.includes('--text');
+  const withSources = !args.includes('--local');
+  const controller = new AbortController();
+  process.on('SIGINT', () => controller.abort());
+  process.on('SIGTERM', () => controller.abort());
+  let prev: Tick | undefined;
+  for await (const tick of watch(config, { now, withSources, signal: controller.signal })) {
+    // The first tick is the baseline; with --initial it is reported as "added".
+    // Sources answer a little later than local sessions: the first tick with a view is the card baseline.
+    const baseline = !prev || (tick.view && !prev.view);
+    const events = baseline && !args.includes('--initial') ? diffTicks(prev, { ...tick, view: undefined }) : diffTicks(prev, tick);
+    for (const e of events) console.log(text ? formatEvent(e) : JSON.stringify(e));
+    prev = tick;
+  }
+  return 0;
+}
+
+const WAIT_USAGE = `usage:
+  dev-inbox wait agent [match]          until a matching agent stops working (waiting or done)
+  dev-inbox wait job [match]            until a matching job finishes (exit 1 if it failed)
+  dev-inbox wait card <match> [--gone | --rule <id> | --bucket now|today|digest]
+                                        default: until the card's status (rule) changes
+options: --timeout 30m (exit 124 when it runs out)`;
+
+/** Exit codes: 0 happened, 1 a waited job failed, 2 usage, 124 timeout. Prints one line about what happened. */
+export async function waitCommand(config: AppConfig, args: string[], now: () => Date): Promise<number> {
+  const [what, ...rest] = args;
+  const opt = (name: string) => {
+    const i = rest.indexOf(name);
+    return i >= 0 ? rest[i + 1] : undefined;
+  };
+  const values = new Set(['--timeout', '--rule', '--bucket'].map((o) => opt(o)).filter(Boolean));
+  const query = rest.find((a) => !a.startsWith('--') && !values.has(a)) ?? '';
+  const timeout = parseDuration(opt('--timeout'));
+  if (!what || !['agent', 'job', 'card'].includes(what) || (what === 'card' && !query) || (opt('--timeout') && !timeout)) {
+    console.error(WAIT_USAGE);
+    return 2;
+  }
+  const controller = new AbortController();
+  const timer = timeout ? setTimeout(() => controller.abort(), timeout) : undefined;
+  const started = now();
+  let initial: { rule: string; bucket: Bucket } | undefined;
+  let seen = false;
+  try {
+    for await (const tick of watch(config, { now, withSources: what === 'card', signal: controller.signal })) {
+      if (what !== 'card') {
+        const kind = what === 'agent' ? 'agent' : 'job';
+        // Only a state reached after the wait started counts, so an old "done" does not end it at once.
+        const hit = tick.sessions.find((s) => s.kind === kind && (!query || sessionMatches(s, query)) && s.state !== 'working' && new Date(s.since) >= started);
+        if (hit) {
+          console.log(`${hit.kind === 'job' ? `\`${hit.command ?? hit.title}\`` : `${hit.tool} · ${where(hit)}`}: ${hit.state}${hit.waitingFor ? ` for ${hit.waitingFor}` : ''}`);
+          return hit.state === 'failed' ? 1 : 0;
+        }
+        continue;
+      }
+      if (!tick.view) continue;
+      const found = cardsOf(tick.view).find((c) => cardMatches(c.card, query));
+      if (found) seen = true;
+      if (!initial && found) initial = { rule: found.card.verdict.ruleId, bucket: found.bucket };
+      const rule = opt('--rule');
+      const bucket = opt('--bucket');
+      const done = rest.includes('--gone')
+        ? seen && !found
+        : rule
+          ? found?.card.verdict.ruleId === rule
+          : bucket
+            ? found?.bucket === bucket
+            : Boolean(initial && found && (found.card.verdict.ruleId !== initial.rule || found.bucket !== initial.bucket)) || (Boolean(initial) && !found);
+      if (done) {
+        console.log(found ? `${found.bucket.toUpperCase()}: ${found.card.verdict.reason} · ${found.card.title}` : `gone: ${query}`);
+        return 0;
+      }
+    }
+    console.error(`timed out after ${opt('--timeout')}`);
+    return 124;
+  } finally {
+    clearTimeout(timer);
+  }
+}

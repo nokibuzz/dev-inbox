@@ -32,7 +32,14 @@ export interface Rule {
 const hoursSince = (iso: string, now: Date) => (now.getTime() - new Date(iso).getTime()) / 3_600_000;
 const minutesUntil = (iso: string, now: Date) => (new Date(iso).getTime() - now.getTime()) / 60_000;
 
+function runtime(i: InboxItem): string {
+  const s = i.session;
+  if (!s) return '?';
+  return duration((new Date(s.since).getTime() - new Date(s.startedAt).getTime()) / 3_600_000);
+}
+
 export function duration(hours: number): string {
+  if (hours < 1 / 60) return `${Math.max(1, Math.round(hours * 3600))}s`;
   if (hours < 1) return `${Math.max(1, Math.round(hours * 60))} min`;
   if (hours < 48) return `${Math.round(hours)}h`;
   return `${Math.round(hours / 24)} days`;
@@ -42,6 +49,10 @@ const BAD_HEALTH = ['Degraded', 'Missing'];
 const BAD_PHASE = ['Failed', 'Error'];
 /** "OPS-70" if the title has a ticket key, else "!21" from the MR ref. */
 const shortRef = (i: InboxItem) => /\b[A-Z][A-Z0-9]{1,9}-\d+\b/.exec(i.title)?.[0] ?? (i.ref?.match(/![0-9]+$/)?.[0] ?? i.title);
+
+const where = (i: InboxItem) => i.session?.cwd?.split('/').filter(Boolean).pop() ?? 'unknown dir';
+const toolName = (tool: string) => ({ 'claude-code': 'Claude Code', codex: 'Codex' })[tool] ?? tool;
+const sinceH = (i: InboxItem, c: RuleContext) => hoursSince(i.session?.since ?? i.createdAt, c.now);
 
 const clock = (iso: string) =>
   new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
@@ -56,6 +67,18 @@ export const DEFAULT_RULES: Rule[] = [
     bucket: 'now',
     when: (i, c) => i.kind === 'meeting' && !!i.meeting && minutesUntil(i.meeting.start, c.now) >= 0 && minutesUntil(i.meeting.start, c.now) <= c.meetingSoonMinutes,
     reason: (i, c) => `Starts in ${Math.round(minutesUntil(i.meeting!.start, c.now))} min`,
+  },
+  {
+    id: 'agent-needs-permission',
+    bucket: 'now',
+    when: (i) => i.kind === 'agent' && i.session?.state === 'waiting' && i.session.waitingFor === 'permission',
+    reason: (i, c) => `${toolName(i.session!.tool)} in ${where(i)} needs your permission (${duration(sinceH(i, c))})`,
+  },
+  {
+    id: 'job-failed',
+    bucket: 'now',
+    when: (i, c) => i.kind === 'job' && i.session?.state === 'failed' && sinceH(i, c) <= 1,
+    reason: (i) => `\`${i.session!.command}\` failed (exit ${i.session!.exitCode ?? '?'}) after ${runtime(i)}`,
   },
   {
     id: 'deploy-pipeline-failed',
@@ -95,6 +118,33 @@ export const DEFAULT_RULES: Rule[] = [
     bucket: 'today',
     when: (i) => !!i.waiting,
     reason: (i, c) => `${i.waiting!.who} is waiting for your ${i.waiting!.for} (${duration(hoursSince(i.waiting!.since, c.now))})`,
+  },
+  {
+    id: 'agent-waiting',
+    bucket: 'today',
+    when: (i, c) => i.kind === 'agent' && (i.session?.state === 'waiting' || (i.session?.state === 'done' && sinceH(i, c) <= 2)),
+    reason: (i, c) =>
+      i.session!.state === 'done'
+        ? `${toolName(i.session!.tool)} finished in ${where(i)}, your turn (${duration(sinceH(i, c))} ago)`
+        : `${toolName(i.session!.tool)} in ${where(i)} is waiting for you (${duration(sinceH(i, c))})`,
+  },
+  {
+    id: 'job-failed-earlier',
+    bucket: 'today',
+    when: (i) => i.kind === 'job' && i.session?.state === 'failed',
+    reason: (i, c) => `\`${i.session!.command}\` failed (exit ${i.session!.exitCode ?? '?'}) ${duration(sinceH(i, c))} ago`,
+  },
+  {
+    id: 'job-done',
+    bucket: 'digest',
+    when: (i) => i.kind === 'job' && i.session?.state === 'done',
+    reason: (i) => `\`${i.session!.command}\` finished in ${runtime(i)}`,
+  },
+  {
+    id: 'agent-idle',
+    bucket: 'digest',
+    when: (i) => i.kind === 'agent',
+    reason: (i, c) => `${toolName(i.session!.tool)} in ${where(i)} finished ${duration(sinceH(i, c))} ago`,
   },
   {
     id: 'my-mr-conflict',

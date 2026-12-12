@@ -8,7 +8,7 @@ Two needs came together:
 
 - **Close the loop locally.** "Done" and "snooze" must stick across restarts. Hiding things without a trace
   breaks trust, the adoption risk named in PRODUCT.md.
-- **Follow a change after merge** (Petar's request): merged → pipeline on the target branch → Argo CD sync
+- **Follow a change after merge** (a user request): merged → pipeline on the target branch → Argo CD sync
   and health. Today people check this by hand in three UIs.
 
 ## Decision

@@ -1,8 +1,19 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { SourceStats } from '../core/item.js';
+import type { SessionState, SourceStats } from '../core/item.js';
+import type { SessionRow } from '../local/sessions.js';
+import type { Snapshot } from './snapshot.js';
 import type { CardState, StateStore } from './state.js';
+
+export interface Focus {
+  startedAt: string;
+  until: string;
+}
+
+/** Fields a session update may set. Omitted fields keep their stored value. */
+export type SessionUpdate = Pick<SessionRow, 'id' | 'kind' | 'tool'> &
+  Partial<Omit<SessionRow, 'id' | 'kind' | 'tool' | 'since' | 'updatedAt' | 'startedAt'>> & { state: SessionState };
 
 /**
  * SQLite storage through Node's built-in `node:sqlite`: no native dependency, so `npx` stays simple.
@@ -22,24 +33,147 @@ export class SqliteStore implements StateStore {
       CREATE TABLE IF NOT EXISTS polls (
         at TEXT NOT NULL, source TEXT NOT NULL, tool_calls INTEGER, bytes INTEGER,
         ms INTEGER, items INTEGER, errors INTEGER);
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, tool TEXT NOT NULL, title TEXT NOT NULL,
+        state TEXT NOT NULL, waiting_for TEXT, cwd TEXT, detail TEXT, command TEXT,
+        exit_code INTEGER, pid INTEGER, started_at TEXT NOT NULL, since TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
+    // Added after the first release: old files get the column, new ones already have it.
+    try {
+      this.db.exec('ALTER TABLE sessions ADD COLUMN location TEXT');
+    } catch {
+      // Column exists.
+    }
+    for (const col of ['until_event TEXT', 'rule_id TEXT']) {
+      try {
+        this.db.exec(`ALTER TABLE card_state ADD COLUMN ${col}`);
+      } catch {
+        // Column exists.
+      }
+    }
+    // Hooks from several agents can write at once; wait instead of failing on a lock.
+    this.db.exec('PRAGMA busy_timeout = 2000;');
+  }
+
+  /** Inserts or updates a session. `since` moves only when the state changes, so waits are measured right. */
+  upsertSession(u: SessionUpdate, now: Date): void {
+    const at = now.toISOString();
+    const prev = this.db.prepare('SELECT state, since, started_at FROM sessions WHERE id = ?').get(u.id);
+    const since = prev && prev.state === u.state ? String(prev.since) : at;
+    this.db
+      .prepare(
+        `INSERT INTO sessions (id, kind, tool, title, state, waiting_for, cwd, detail, command, exit_code, pid, started_at, since, updated_at, location)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           tool = excluded.tool, state = excluded.state, waiting_for = excluded.waiting_for,
+           title = COALESCE(NULLIF(excluded.title, ''), sessions.title),
+           cwd = COALESCE(excluded.cwd, sessions.cwd), detail = excluded.detail,
+           command = COALESCE(excluded.command, sessions.command), exit_code = excluded.exit_code,
+           pid = COALESCE(excluded.pid, sessions.pid), since = excluded.since, updated_at = excluded.updated_at,
+           location = COALESCE(excluded.location, sessions.location)`,
+      )
+      .run(
+        u.id,
+        u.kind,
+        u.tool,
+        u.title ?? '',
+        u.state,
+        u.state === 'waiting' ? (u.waitingFor ?? 'input') : null,
+        u.cwd ?? null,
+        u.detail ?? null,
+        u.command ?? null,
+        u.exitCode ?? null,
+        u.pid ?? null,
+        prev ? String(prev.started_at) : at,
+        since,
+        at,
+        u.location ? JSON.stringify(u.location) : null,
+      );
+  }
+
+  endSession(id: string): void {
+    this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
+  }
+
+  sessions(): SessionRow[] {
+    return this.db
+      .prepare('SELECT * FROM sessions ORDER BY updated_at DESC')
+      .all()
+      .map((r) => ({
+        id: String(r.id),
+        kind: r.kind === 'job' ? 'job' : 'agent',
+        tool: String(r.tool),
+        title: String(r.title),
+        state: String(r.state) as SessionState,
+        waitingFor: r.waiting_for == null ? undefined : (String(r.waiting_for) as 'permission' | 'input'),
+        cwd: r.cwd == null ? undefined : String(r.cwd),
+        detail: r.detail == null ? undefined : String(r.detail),
+        command: r.command == null ? undefined : String(r.command),
+        exitCode: r.exit_code == null ? undefined : Number(r.exit_code),
+        pid: r.pid == null ? undefined : Number(r.pid),
+        startedAt: String(r.started_at),
+        since: String(r.since),
+        updatedAt: String(r.updated_at),
+        location: r.location == null ? undefined : (JSON.parse(String(r.location)) as SessionRow['location']),
+      }));
+  }
+
+  /** Drops sessions that stopped reporting long ago. */
+  pruneSessions(now: Date, days = 2): void {
+    this.db.prepare('DELETE FROM sessions WHERE updated_at < ?').run(new Date(now.getTime() - days * 86_400_000).toISOString());
+  }
+
+  private getKv<T>(key: string): T | undefined {
+    const row = this.db.prepare('SELECT value FROM kv WHERE key = ?').get(key);
+    return row ? (JSON.parse(String(row.value)) as T) : undefined;
+  }
+
+  private setKv(key: string, value: unknown): void {
+    if (value === undefined) this.db.prepare('DELETE FROM kv WHERE key = ?').run(key);
+    else this.db.prepare('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)').run(key, JSON.stringify(value));
+  }
+
+  /** The last triaged view, for `status`, the MCP server and anything else that must not poll. */
+  saveSnapshot(s: Snapshot): void {
+    this.setKv('snapshot', s);
+  }
+  snapshot(): Snapshot | undefined {
+    return this.getKv<Snapshot>('snapshot');
+  }
+
+  /** Small one-time markers, e.g. "the guide was shown". */
+  flag(name: string): boolean {
+    return this.getKv<boolean>(`flag:${name}`) === true;
+  }
+  setFlag(name: string, value: boolean): void {
+    this.setKv(`flag:${name}`, value || undefined);
+  }
+
+  focus(): Focus | undefined {
+    return this.getKv<Focus>('focus');
+  }
+  setFocus(f: Focus | undefined): void {
+    this.setKv('focus', f);
   }
 
   list(): CardState[] {
-    return this.db.prepare('SELECT card_id, keys, action, until, fingerprint, at FROM card_state').all().map((r) => ({
+    return this.db.prepare('SELECT card_id, keys, action, until, fingerprint, at, until_event, rule_id FROM card_state').all().map((r) => ({
       cardId: String(r.card_id),
       keys: JSON.parse(String(r.keys)) as string[],
       action: r.action === 'snoozed' ? 'snoozed' : 'done',
       until: r.until == null ? undefined : String(r.until),
       fingerprint: String(r.fingerprint),
       at: String(r.at),
+      untilEvent: r.until_event === 'status' || r.until_event === 'now' ? r.until_event : undefined,
+      ruleId: r.rule_id == null ? undefined : String(r.rule_id),
     }));
   }
 
   set(s: CardState): void {
     this.db
-      .prepare('INSERT OR REPLACE INTO card_state (card_id, keys, action, until, fingerprint, at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(s.cardId, JSON.stringify(s.keys), s.action, s.until ?? null, s.fingerprint, s.at);
+      .prepare('INSERT OR REPLACE INTO card_state (card_id, keys, action, until, fingerprint, at, until_event, rule_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(s.cardId, JSON.stringify(s.keys), s.action, s.until ?? null, s.fingerprint, s.at, s.untilEvent ?? null, s.ruleId ?? null);
   }
 
   clear(cardId: string): void {

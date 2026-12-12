@@ -1,6 +1,6 @@
 /**
- * SYNTHETIC calendar events for the local day of `now`, shaped like the Google Calendar API
- * (`{ items: [{ id, summary, description, start: { dateTime }, end, attendees, htmlLink }] }`).
+ * SYNTHETIC calendar events for the local day of `now`, shaped like
+ * Google Calendar MCP `list_events` (`{ events: [{ id, summary, description, start: { dateTime }, end, attendees, htmlLink }] }`).
  */
 export interface CalEvent {
   id: string;
