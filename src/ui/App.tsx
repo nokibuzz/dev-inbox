@@ -5,6 +5,7 @@ import { focusActive, suggestFocus, type FocusWindow } from '../core/focus.js';
 import type { SourceStats } from '../core/item.js';
 import type { Bucket, Rule } from '../core/rules.js';
 import { triage, type Card, type TriageOptions } from '../core/triage.js';
+import { formatChanges } from '../local/changes.js';
 import { isLive, sessionItems, where, type SessionRow } from '../local/sessions.js';
 import type { PollResult } from '../sources/runner.js';
 import { actionApplies, type CustomAction } from '../actions.js';
@@ -228,7 +229,7 @@ export function App({
     if (afterFocus && !focus) {
       const arrived = (['now', 'today', 'digest'] as const)
         .flatMap((b) => view.buckets[b])
-        .filter((c) => c.items.some(({ item }) => item.createdAt >= afterFocus.startedAt))
+        .filter((c) => c.items.some(({ item }) => Date.parse(item.createdAt) >= Date.parse(afterFocus.startedAt)))
         .filter(matchesFilter);
       rows.push({ type: 'header', section: 'focus', count: arrived.length });
       arrived.forEach(add);
@@ -290,6 +291,21 @@ export function App({
     openMenu(`Snooze "${card.title}"`, items);
   };
 
+  /** Every live agent and job, also the working ones: who needs you first, then the rest. Enter jumps. */
+  const agentsMenu = () => {
+    const order = { waiting: 0, failed: 1, done: 2, working: 3 } as const;
+    const sessions = [...liveSessions].sort((a, b) => order[a.state] - order[b.state] || a.since.localeCompare(b.since));
+    if (!sessions.length) return setNotice('No live agents or jobs. Claude Code sessions show up by themselves; see dev-inbox doctor.');
+    openMenu(
+      `Agents and jobs (${sessions.length})`,
+      sessions.map((s) => ({
+        label: `${STATE_ICON[s.state]} ${s.kind === 'job' ? `\`${s.command}\`` : `${toolName(s.tool)} · ${where(s)}`} · ${s.state}${s.waitingFor ? ` for ${s.waitingFor}` : ''} ${age(s.since, at)}`,
+        hint: [s.title !== where(s) ? s.title : undefined, formatChanges(s.changes?.for === s.since ? s.changes : undefined), s.detail].filter(Boolean).join(' · ') || undefined,
+        run: () => setNotice(jumpTo ? jumpTo(s) : 'Run: dev-inbox jump'),
+      })),
+    );
+  };
+
   const paletteMenu = () => {
     const builtIn = (Object.keys(ACTIONS) as ActionId[])
       .filter((a) => !['palette', 'move-up', 'move-down'].includes(a))
@@ -317,6 +333,8 @@ export function App({
         return setShowHelp(true);
       case 'palette':
         return paletteMenu();
+      case 'agents':
+        return agentsMenu();
       case 'guide':
         return setGuideStep(0);
       case 'wizard':
@@ -359,7 +377,11 @@ export function App({
         return;
       }
       case 'restore':
-        if (showHidden) act(`Restored: ${current.title}`, () => store.clear(current.id));
+        // States are matched by keys, and a card's id can change when items join it: clear by keys.
+        if (showHidden)
+          act(`Restored: ${current.title}`, () => {
+            for (const st of store.list()) if (st.cardId === current.id || st.keys.some((k) => current.keys.includes(k))) store.clear(st.cardId);
+          });
         return;
     }
     if (showHidden) return;
@@ -551,7 +573,7 @@ export function App({
               </Text>
             </Text>
           ))}
-          {liveSessions.length > 4 && <Text dimColor>  +{liveSessions.length - 4} more sessions</Text>}
+          {liveSessions.length > 4 && <Text dimColor>  +{liveSessions.length - 4} more · a to see all</Text>}
         </Box>
       )}
 
@@ -608,7 +630,7 @@ export function App({
         )}
         {notice && !typing && <Text color={theme.ok} wrap="truncate-end">{notice}</Text>}
         <Text dimColor>
-          {showHidden ? 'j/k move · u restore · h back · q quit' : 'j/k move · o open · g jump · x done · s/S/e snooze · f focus · / filter · : commands · ? help'}
+          {showHidden ? 'j/k move · u restore · h back · q quit' : 'j/k move · o open · g jump · a agents · x done · s/S/e snooze · f focus · / filter · : commands · ? help'}
         </Text>
       </Box>
     </Box>

@@ -11,6 +11,8 @@ export interface RuleContext {
   meetingSoonMinutes: number;
   /** A passed pipeline with no deploy after this many minutes is worth a look. */
   deployStuckMinutes: number;
+  /** False when no Argo CD source is set up: then "not deployed yet" means nothing. */
+  deployTracking?: boolean;
 }
 
 export interface Verdict {
@@ -75,9 +77,15 @@ export const DEFAULT_RULES: Rule[] = [
     reason: (i, c) => `${toolName(i.session!.tool)} in ${where(i)} needs your permission (${duration(sinceH(i, c))})`,
   },
   {
+    id: 'agent-failed',
+    bucket: 'now',
+    when: (i, c) => i.kind === 'agent' && i.session?.state === 'failed' && sinceH(i, c) <= 4,
+    reason: (i, c) => `${toolName(i.session!.tool)} in ${where(i)} stopped with an error (${duration(sinceH(i, c))} ago)`,
+  },
+  {
     id: 'job-failed',
     bucket: 'now',
-    when: (i, c) => i.kind === 'job' && i.session?.state === 'failed' && sinceH(i, c) <= 1,
+    when: (i, c) => i.kind === 'job' && i.session?.state === 'failed' && i.session.exitCode !== 130 && sinceH(i, c) <= 1,
     reason: (i) => `\`${i.session!.command}\` failed (exit ${i.session!.exitCode ?? '?'}) after ${runtime(i)}`,
   },
   {
@@ -129,6 +137,12 @@ export const DEFAULT_RULES: Rule[] = [
         : `${toolName(i.session!.tool)} in ${where(i)} is waiting for you (${duration(sinceH(i, c))})`,
   },
   {
+    id: 'job-interrupted',
+    bucket: 'digest',
+    when: (i) => i.kind === 'job' && i.session?.state === 'failed' && i.session.exitCode === 130,
+    reason: (i) => `\`${i.session!.command}\` was interrupted (Ctrl+C) after ${runtime(i)}`,
+  },
+  {
     id: 'job-failed-earlier',
     bucket: 'today',
     when: (i) => i.kind === 'job' && i.session?.state === 'failed',
@@ -169,6 +183,7 @@ export const DEFAULT_RULES: Rule[] = [
     bucket: 'today',
     when: (i, c) =>
       i.kind === 'deploy' &&
+      c.deployTracking !== false &&
       !i.deploy?.app &&
       i.deploy?.pipeline?.status === 'success' &&
       !!i.deploy.pipeline.finishedAt &&
@@ -185,13 +200,15 @@ export const DEFAULT_RULES: Rule[] = [
     id: 'deploy-in-progress',
     bucket: 'digest',
     when: (i) => i.kind === 'deploy',
-    reason: (i) =>
-      !i.deploy?.pipeline
-        ? `Merged into ${i.deploy?.branch ?? 'target'}, no pipeline yet`
-        : i.deploy.pipeline.status === 'success'
-          ? 'Pipeline passed, waiting for Argo CD'
-          : i.deploy.app
-            ? `Deploying to ${i.deploy.app.name} (${i.deploy.app.health})`
+    reason: (i, c) =>
+      i.deploy?.app
+        ? `Deploying to ${i.deploy.app.name} (${i.deploy.app.health})`
+        : !i.deploy?.pipeline
+          ? `Merged into ${i.deploy?.branch ?? 'target'}, no pipeline yet`
+          : i.deploy.pipeline.status === 'success'
+            ? c.deployTracking === false
+              ? `Pipeline passed on ${i.deploy.branch}`
+              : 'Pipeline passed, waiting for Argo CD'
             : `Pipeline ${i.deploy.pipeline.status} on ${i.deploy.branch}`,
   },
   {

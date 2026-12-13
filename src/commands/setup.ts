@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url';
+import { CLAUDE_HOOK_EVENTS, CODEX_HOOK_EVENTS } from '../local/install.js';
 
 /**
  * `dev-inbox setup <claude|codex|mcp|statusline|tmux>` prints the snippet to add. It never edits your files:
@@ -12,7 +13,7 @@ export function selfCommand(): string {
 
 export function setupText(target: string | undefined, self = selfCommand()): string {
   const hook = `${self} hook claude`;
-  const events = ['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PermissionRequest', 'Notification', 'Stop', 'SessionEnd'];
+  const events = CLAUDE_HOOK_EVENTS;
   switch (target) {
     case 'claude':
       return [
@@ -22,7 +23,14 @@ export function setupText(target: string | undefined, self = selfCommand()): str
         self.includes('tsx') ? '\n# Tip: run `npm run build` first; the built CLI starts much faster than tsx on every hook.' : '',
       ].join('\n');
     case 'codex':
-      return ['# Add to ~/.codex/config.toml. Codex reports only "turn complete", so Dev Inbox shows Codex as done or not.', `notify = ${JSON.stringify([...splitCmd(self), 'hook', 'codex'])}`].join('\n');
+      return [
+        '# Merge into ~/.codex/hooks.json, then trust the hooks once in Codex with /hooks.',
+        '# Codex then reports working, waiting for approval and done.',
+        JSON.stringify({ hooks: Object.fromEntries(CODEX_HOOK_EVENTS.map((e) => [e, [{ hooks: [{ type: 'command', command: `${self} hook codex` }] }]])) }, null, 2),
+        '',
+        '# Older Codex without hooks: add this line to ~/.codex/config.toml instead (reports "turn done" only).',
+        `notify = ${JSON.stringify([...splitCmd(self), 'hook', 'codex'])}`,
+      ].join('\n');
     case 'mcp':
       return ['# Let Claude Code ask Dev Inbox what needs you:', `claude mcp add dev-inbox -- ${self} mcp`].join('\n');
     case 'statusline':

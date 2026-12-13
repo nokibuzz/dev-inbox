@@ -44,7 +44,10 @@ export interface Visible extends Triage {
 }
 
 export function fingerprint(card: Card): string {
-  const parts = card.items.map(({ item }) => `${item.id}|${item.status ?? ''}|${item.waiting?.since ?? ''}|${item.deploy ? JSON.stringify(item.deploy) : ''}`).sort();
+  // session.since moves on every state change: "done" on one permission request must not hide the next one.
+  const parts = card.items
+    .map(({ item }) => `${item.id}|${item.status ?? ''}|${item.waiting?.since ?? ''}|${item.deploy ? JSON.stringify(item.deploy) : ''}|${item.session?.since ?? ''}`)
+    .sort();
   return createHash('sha1').update(parts.join('\n')).digest('hex').slice(0, 16);
 }
 

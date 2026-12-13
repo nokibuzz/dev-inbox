@@ -61,6 +61,8 @@ export const GOOGLE_CALENDAR_CALLS: DeclarativeCall[] = [
       meeting: { start: '{start.dateTime}', end: '{end.dateTime}', attendees: '{attendees[].email}', agenda: '{description}' },
     },
     skipStatus: ['cancelled'],
+    // All-day events (holidays, out of office) have start.date and no time: not a meeting to prepare for.
+    skipWithout: 'start.dateTime',
   },
 ];
 
@@ -100,11 +102,24 @@ export async function loadConfig(path?: string, opts: { demo?: boolean } = {}): 
   return fromFile(file, base);
 }
 
+/** Rule settings for triage, from the config. Deploy tracking needs an Argo CD source. */
+export function triageOptionsOf(config: AppConfig) {
+  return { ...config.rules, people: config.people, deployTracking: config.sources.some((s) => s.type === 'argocd' || /argo/i.test(s.id)) };
+}
+
+/** At least 10 s between polls: a typo like 0 or "5s" must not hammer GitLab or Jira (rate limits). */
+export const MIN_POLL_SECONDS = 10;
+export function safePollSeconds(v: unknown): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? Math.max(MIN_POLL_SECONDS, n) : 60;
+}
+
 async function fromFile(file: string, base: AppConfig): Promise<AppConfig> {
   const { loadSecrets } = await import('./secrets.js');
   loadSecrets();
   const parsed = JSON.parse(await readFile(file, 'utf8')) as Partial<AppConfig>;
   // A config without "sources" keeps the synthetic ones and only changes settings (e.g. feature flags).
+  if (parsed.pollSeconds !== undefined) parsed.pollSeconds = safePollSeconds(parsed.pollSeconds);
   if (!parsed.sources) return { ...base, ...parsed, synthetic: true, sources: base.sources, path: file };
   const disabled: { id: string; reason: string }[] = [];
   const sources: SourceConfig[] = [];

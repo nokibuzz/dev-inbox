@@ -4,6 +4,8 @@ import { basename } from 'node:path';
 import { z } from 'zod';
 import type { AppConfig } from '../config.js';
 import { focusActive } from '../core/focus.js';
+import { refreshLocal } from '../local/refresh.js';
+import { maskSecrets } from '../mask.js';
 import { isLive, type SessionRow } from '../local/sessions.js';
 import type { SqliteStore } from '../store/sqlite.js';
 import type { Snapshot, SnapshotCard } from '../store/snapshot.js';
@@ -55,7 +57,7 @@ export function renderInbox(input: {
   if (live.length) {
     lines.push('', 'LOCAL AGENTS AND JOBS');
     for (const s of live.slice(0, input.limit)) {
-      const what = s.kind === 'job' ? `\`${s.command}\`` : `${toolName(s.tool)} in ${s.cwd ? basename(s.cwd) : '?'}`;
+      const what = s.kind === 'job' ? `\`${maskSecrets(s.command)}\`` : `${toolName(s.tool)} in ${s.cwd ? basename(s.cwd) : '?'}`;
       lines.push(`- ${what}: ${s.state}${s.waitingFor ? ` (${s.waitingFor})` : ''}${s.exitCode !== undefined ? `, exit ${s.exitCode}` : ''}, ${minutesAgo(s.since, now)} min`);
     }
   }
@@ -98,6 +100,7 @@ export function createInboxServer(config: AppConfig, local: SqliteStore, state: 
       const now = clock();
       if (refresh) await refreshSnapshot(config, now);
       const buckets = bucket === 'all' ? (['now', 'today', 'digest'] as const) : bucket ? ([bucket] as const) : (['now', 'today'] as const);
+      await refreshLocal(local, now, config.features);
       return text(renderInbox({ snapshot: state.snapshot(), sessions: local.sessions(), now, buckets: [...buckets], limit: limit ?? 10, focus: local.focus() }));
     },
   );
@@ -131,6 +134,11 @@ export function createInboxServer(config: AppConfig, local: SqliteStore, state: 
     },
     async ({ state: s, summary, waiting_for }) => {
       const client = server.server.getClientVersion()?.name ?? 'agent';
+      // Hooks or discovery already track this agent in this directory: a second card would be noise.
+      const tracked = local
+        .sessions()
+        .find((x) => x.kind === 'agent' && !x.id.startsWith('mcp:') && x.cwd === cwd && clock().getTime() - new Date(x.updatedAt).getTime() < 10 * 60_000);
+      if (tracked) return text(`Status noted. Dev Inbox already tracks this session through ${tracked.tool} hooks; nothing to add.`);
       local.upsertSession(
         { id: `mcp:${client}:${cwd}`, kind: 'agent', tool: client, cwd, title: basename(cwd), state: s, waitingFor: waiting_for, detail: summary },
         clock(),

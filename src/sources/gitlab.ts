@@ -59,8 +59,24 @@ const branchKey = (project: string, ref: string) => `branch:${project}@${ref}`;
 /** Shared branches get many unrelated changes; a key on them would merge unrelated cards. Use the SHA there. */
 const SHARED_REF = /^(main|master|develop|development|trunk|release[/-].*|hotfix[/-].*)$/;
 
+/** Words that look like ticket keys in lower-case branch names: node-22, utf-8, release-1… */
+const NOT_A_PROJECT = new Set(['NODE', 'UTF', 'ISO', 'SHA', 'RFC', 'CVE', 'PY', 'PYTHON', 'JAVA', 'JDK', 'GO', 'TLS', 'SSL', 'HTTP', 'IPV', 'ES', 'ECMA', 'WIN', 'ARM', 'X86', 'AMD', 'MD', 'BASE', 'RELEASE', 'HOTFIX', 'FEATURE', 'FIX', 'BUMP', 'V', 'VERSION']);
+/** Bots name branches after packages and versions, never after tickets. */
+const BOT_BRANCH = /^(renovate|dependabot|snyk|greenkeeper)[/-]/i;
+
+/**
+ * Ticket keys in a branch name. A key written in capitals (PAY-102-retry) is taken as is. A lower-case one
+ * (pay-102-retry) is taken unless its prefix is a common word or a version (node-22, utf-8).
+ */
+export function branchIssueKeys(branch: string): string[] {
+  if (BOT_BRANCH.test(branch)) return [];
+  const exact = issueKeys(branch);
+  const loose = issueKeys(branch.toUpperCase()).filter((k) => !NOT_A_PROJECT.has(k.slice('issue:'.length).split('-')[0]!));
+  return [...new Set([...exact, ...loose])];
+}
+
 function mrKeys(m: GlMergeRequest): string[] {
-  return [`mr:${m.references.full}`, branchKey(mrProject(m), m.source_branch), ...issueKeys(m.title, m.source_branch.toUpperCase())];
+  return [`mr:${m.references.full}`, branchKey(mrProject(m), m.source_branch), ...issueKeys(m.title), ...branchIssueKeys(m.source_branch)];
 }
 
 export function fromTodo(source: string, t: GlTodo, me: GlUser): InboxItem {
@@ -190,6 +206,6 @@ export function fromPipeline(source: string, p: GlPipeline, me: GlUser): InboxIt
     mine: p.user.username === me.username,
     status: 'failed',
     ref: p.ref,
-    keys: [...(SHARED_REF.test(p.ref) ? [] : [branchKey(project, p.ref)]), shaKey(p.sha), ...issueKeys(p.ref.toUpperCase())],
+    keys: [...(SHARED_REF.test(p.ref) ? [] : [branchKey(project, p.ref)]), shaKey(p.sha), ...branchIssueKeys(p.ref)],
   };
 }

@@ -55,7 +55,8 @@ export function fromApp(source: string, a: ArgoApp, uiUrl?: string): InboxItem {
     title: `${a.metadata.name}: ${status.health}, ${status.sync}`,
     url: status.url,
     project: a.spec.project,
-    createdAt: status.syncedAt ?? a.status.reconciledAt,
+    // An app that never synced has no time: "seen now" keeps sorting and ages sane.
+    createdAt: status.syncedAt ?? a.status?.reconciledAt ?? new Date().toISOString(),
     status: status.health,
     ref: a.metadata.name,
     keys: [`app:${a.metadata.name}`, ...shas.map(shaKey)],

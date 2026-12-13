@@ -1,3 +1,4 @@
+import { refreshLocal } from '../local/refresh.js';
 import { runJump } from '../local/jump.js';
 import { jumpPlan } from '../local/location.js';
 import { isLive, where, type SessionRow } from '../local/sessions.js';
@@ -25,6 +26,7 @@ export function jumpToSession(s: Pick<SessionInfo, 'location' | 'cwd' | 'tool'>)
 
 export async function jumpCommand(args: string[], now: Date): Promise<number> {
   const local = await openLocal();
+  await refreshLocal(local, now, undefined, { everyMs: 0 });
   const sessions = local.sessions().filter((s) => isLive(s, now));
   local.close();
   const query = args.find((a) => !a.startsWith('-'));

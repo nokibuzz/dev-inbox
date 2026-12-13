@@ -158,7 +158,17 @@ switch (command) {
     const { tuiCommand } = await import('./commands/tui.js');
     const config = await loadConfig(option(rest, '--config') ?? option(rest, '-c'), { demo: rest.includes('--demo') });
     const interval = option(rest, '--interval');
-    if (interval) config.pollSeconds = Number(interval);
+    if (interval) {
+      const { parseDuration } = await import('./commands/watch.js');
+      const { safePollSeconds, MIN_POLL_SECONDS } = await import('./config.js');
+      const ms = parseDuration(interval);
+      if (ms === undefined) {
+        console.error(`--interval: "${interval}" is not a duration. Use 30, 30s, 2m.`);
+        process.exit(2);
+      }
+      config.pollSeconds = safePollSeconds(ms / 1000);
+      if (ms / 1000 < MIN_POLL_SECONDS) console.error(`--interval: using the minimum, ${MIN_POLL_SECONDS}s.`);
+    }
     await tuiCommand(config, { once: rest.includes('--once'), now: clock, guide: rest.includes('--no-guide') ? 'never' : 'auto' });
     break;
   }

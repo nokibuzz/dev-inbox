@@ -6,6 +6,14 @@ import type { SourceAdapter, SourceConfig } from './types.js';
 export interface ConnectedSource {
   adapter: SourceAdapter;
   conn: McpConnection;
+  /** Needed to reconnect. Absent in tests that build a source by hand. */
+  config?: SourceConfig;
+  /** Why the connection is down, if it is. The next poll after `reconnectAt` connects again. */
+  down?: string;
+  reconnectAt?: number;
+  failures?: number;
+  /** Items of the last poll without errors, kept while the source fails, so cards do not vanish. */
+  lastGood?: { items: InboxItem[]; at: Date };
 }
 
 export interface PollResult {
@@ -13,44 +21,115 @@ export interface PollResult {
   stats: SourceStats[];
 }
 
+const RETRY_MS = 30_000;
+const MAX_RETRY_MS = 10 * 60_000;
+/** Errors that mean the connection itself is gone (server exited, network down), not one bad call. */
+const CONNECTION_LOST = /not connected|connection closed|closed|ECONNREFUSED|ECONNRESET|EPIPE|ENOTFOUND|socket hang up|fetch failed|terminated/i;
+
+const deadConnection = (why: string): McpConnection => ({
+  client: undefined as never,
+  callJson: () => Promise.reject(new Error(`Not connected: ${why}`)),
+  close: async () => {},
+});
+
+const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+function markDown(s: ConnectedSource, why: string): void {
+  s.down = why;
+  s.failures = (s.failures ?? 0) + 1;
+  s.reconnectAt = Date.now() + Math.min(RETRY_MS * 2 ** (s.failures - 1), MAX_RETRY_MS);
+}
+
+/**
+ * Connects every enabled source. A source that cannot connect still comes back, marked down:
+ * the poll loop connects it again with backoff (VPN off at start, laptop just woke up).
+ */
 export async function connectSources(configs: SourceConfig[]): Promise<{ sources: ConnectedSource[]; errors: string[] }> {
   const errors: string[] = [];
-  const settled = await Promise.allSettled(
-    configs
-      .filter((c) => c.enabled !== false)
-      .map(async (c) => ({ adapter: createAdapter(c), conn: await connect(c.id, c.server) })),
-  );
+  const enabled = configs.filter((c) => c.enabled !== false);
+  const settled = await Promise.allSettled(enabled.map(async (c) => connect(c.id, c.server)));
   const sources: ConnectedSource[] = [];
   settled.forEach((r, i) => {
-    if (r.status === 'fulfilled') sources.push(r.value);
-    else errors.push(`${configs[i]?.id ?? '?'}: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`);
+    const config = enabled[i]!;
+    let adapter: SourceAdapter;
+    try {
+      adapter = createAdapter(config);
+    } catch (err) {
+      errors.push(`${config.id}: ${message(err)}`);
+      if (r.status === 'fulfilled') void r.value.close().catch(() => {});
+      return;
+    }
+    if (r.status === 'fulfilled') sources.push({ adapter, conn: r.value, config });
+    else {
+      const why = message(r.reason);
+      errors.push(`${config.id}: ${why}`);
+      const s: ConnectedSource = { adapter, conn: deadConnection(why), config };
+      markDown(s, why);
+      sources.push(s);
+    }
   });
   return { sources, errors };
 }
 
-export async function pollSource({ adapter, conn }: ConnectedSource, now: Date): Promise<{ items: InboxItem[]; stats: SourceStats }> {
+async function reconnect(s: ConnectedSource): Promise<void> {
+  if (!s.down || !s.config || Date.now() < (s.reconnectAt ?? 0)) return;
+  try {
+    const conn = await connect(s.config.id, s.config.server);
+    await s.conn.close().catch(() => {});
+    s.conn = conn;
+    s.down = undefined;
+    s.failures = 0;
+  } catch (err) {
+    markDown(s, message(err));
+  }
+}
+
+const hhmm = (d: Date) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+
+export async function pollSource(s: ConnectedSource, now: Date): Promise<{ items: InboxItem[]; stats: SourceStats }> {
+  const { adapter } = s;
   const started = Date.now();
   const stats: SourceStats = { source: adapter.id, toolCalls: 0, bytes: 0, ms: 0, items: 0, errors: [] };
-  const items = await adapter
-    .poll({
-      now,
-      warn: (m) => stats.errors.push(m),
-      async call<T>(tool: string, args: Record<string, unknown> = {}) {
-        stats.toolCalls++;
-        try {
-          const { value, bytes } = await conn.callJson<T>(tool, args);
-          stats.bytes += bytes;
-          return value;
-        } catch (err) {
-          stats.errors.push(err instanceof Error ? err.message : String(err));
-          return undefined;
-        }
-      },
-    })
-    .catch((err: unknown) => {
-      stats.errors.push(`adapter: ${err instanceof Error ? err.message : String(err)}`);
-      return [] as InboxItem[];
-    });
+  await reconnect(s);
+  let failed = 0;
+  let items: InboxItem[];
+  if (s.down) {
+    failed++;
+    stats.errors.push(`not connected (${s.down}); next try in ${Math.max(1, Math.round(((s.reconnectAt ?? 0) - Date.now()) / 1000))}s`);
+    items = [];
+  } else {
+    items = await adapter
+      .poll({
+        now,
+        warn: (m) => stats.errors.push(m),
+        async call<T>(tool: string, args: Record<string, unknown> = {}) {
+          stats.toolCalls++;
+          try {
+            const { value, bytes } = await s.conn.callJson<T>(tool, args);
+            stats.bytes += bytes;
+            return value;
+          } catch (err) {
+            failed++;
+            const why = message(err);
+            stats.errors.push(why);
+            if (CONNECTION_LOST.test(why) && !s.down) markDown(s, why);
+            return undefined;
+          }
+        },
+      })
+      .catch((err: unknown) => {
+        failed++;
+        stats.errors.push(`adapter: ${message(err)}`);
+        return [] as InboxItem[];
+      });
+  }
+  if (failed === 0) s.lastGood = { items, at: now };
+  else if (s.lastGood) {
+    // A failed call must not look like "everything was resolved": keep the last good cards, marked stale.
+    items = s.lastGood.items;
+    stats.stale = true;
+    stats.errors.push(`showing data from ${hhmm(s.lastGood.at)}`);
+  }
   stats.items = items.length;
   stats.ms = Date.now() - started;
   return { items, stats };

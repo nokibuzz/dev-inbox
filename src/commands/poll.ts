@@ -1,4 +1,5 @@
-import type { AppConfig } from '../config.js';
+import { triageOptionsOf, type AppConfig } from '../config.js';
+import { refreshLocal } from '../local/refresh.js';
 import { triage } from '../core/triage.js';
 import { isLive, sessionItems } from '../local/sessions.js';
 import { connectSources, pollAll } from '../sources/runner.js';
@@ -15,8 +16,9 @@ export async function refreshSnapshot(config: AppConfig, now: Date): Promise<Sna
   try {
     const result = await pollAll(sources, now);
     const [local, state] = await Promise.all([openLocal(), openState(config)]);
+    await refreshLocal(local, now, config.features);
     const sessions = local.sessions().filter((s) => isLive(s, now));
-    const view = applyState(triage([...result.items, ...sessionItems(sessions)], now, undefined, { ...config.rules, people: config.people }), state.list(), now);
+    const view = applyState(triage([...result.items, ...sessionItems(sessions)], now, undefined, triageOptionsOf(config)), state.list(), now);
     const snapshot = toSnapshot(view, now, config.synthetic, [...errors, ...result.stats.flatMap((s) => s.errors.map((e) => `${s.source}: ${e}`))]);
     state.saveSnapshot(snapshot);
     state.recordPoll(now, result.stats);

@@ -44,6 +44,8 @@ export const DEMO_STEPS: Step[] = [
 export async function demoCommand(): Promise<void> {
   const home = mkdtempSync(join(tmpdir(), 'dev-inbox-demo-'));
   process.env.DEV_INBOX_HOME = home;
+  // The demo shows synthetic agents only: your real Claude Code sessions stay out of it.
+  process.env.DEV_INBOX_FEATURE_DISCOVER = 'off';
 
   console.log(`\nDev Inbox demo · about 40 seconds · all data is SYNTHETIC
 Home for this demo: ${home} (your real inbox is not touched)

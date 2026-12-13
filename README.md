@@ -118,10 +118,19 @@ runs the commit (matched by image tag or sync revision):
 
 ### Your coding agents and long commands
 
-- **Claude Code and Codex report their state** through hooks: working, waiting for you, or done. A session
-  that needs your permission is a *needs you now* card, like a blocked colleague. The hooks print nothing,
-  always exit 0, and never store your prompt.
-- **`run -- <command>`** runs any command as usual and reports it. If it fails, you get a card.
+- **Claude Code sessions show up with no setup.** Dev Inbox reads `claude agents --json` (Claude Code 2.1.139
+  or newer) every few seconds: every interactive and background session, working, waiting or idle. A session
+  that ended without saying so disappears by itself.
+- **Hooks make it instant and add detail,** for Claude Code and for Codex (`~/.codex/hooks.json`): working,
+  waiting for your permission, done, or stopped with an error (API error, quota). A session that needs your
+  permission is a *needs you now* card, like a blocked colleague. The hooks print nothing, always exit 0, and
+  never store your prompt.
+- **See what the agent changed.** When an agent stops, its card shows the branch, files changed, +/− lines and
+  new files (`git diff --shortstat`, read-only), so you know at once whether a review is waiting.
+- **`a` lists every agent and job,** also the working ones. `Enter` jumps to one.
+- **`run -- <command>`** runs any command as usual and reports it. If it fails, you get a card. Ctrl+C is
+  recorded as "interrupted", not as a failure. Secrets in the command line (`--token`, `KEY=…`, passwords
+  in URLs) are masked before they are stored.
 - **Jump to the agent.** `g` on an agent or job card (or `dev-inbox jump` from anywhere) brings its terminal
   pane to the front. This works with tmux panes, iTerm2 sessions, WezTerm panes, kitty windows (remote control
   on) and VS Code windows. Other terminals only get the app activated.
@@ -179,6 +188,7 @@ is in `DEV_INBOX_*` environment variables.
 | `j` / `k` | move | `h` | hidden cards and why (`u` restores) |
 | `o`, `Enter` | open link (agent cards: jump) | `d` | show or hide the digest |
 | `g` | jump to the agent's terminal | `f` | focus on / off |
+| `a` | all agents and jobs (`Enter` jumps) | | |
 | `x` | done until it changes | `/` | filter by text |
 | `s` / `S` | snooze 2h / until tomorrow 09:00 | `:` | command palette |
 | `e` | snooze until something happens | `y` | copy link or ref |
@@ -194,7 +204,8 @@ is in `DEV_INBOX_*` environment variables.
 | Argo CD | `argocd-mcp` (read-only mode), API token | Built, **not tested on a real server** |
 | Google Calendar | Official Calendar MCP server, OAuth (your own Google Cloud client, read-only scopes) | Built, tested against a fake OAuth server only |
 | GitHub | Official GitHub MCP server, notifications only | Experimental |
-| Claude Code, Codex | Hooks / `notify`, local | Working |
+| Claude Code | `claude agents --json` (no setup) plus optional hooks, local | Working (session list tested on 2.1.346) |
+| Codex | Hooks (`~/.codex/hooks.json`, trust once with `/hooks`), or the older `notify` | Hooks mapped from the docs, **not tested live** |
 | Outlook, Teams | OAuth is ready; needs a Microsoft MCP server (maybe an M365 Copilot licence) | Not available yet |
 | Codex Cloud | `codex cloud` is experimental, no stable task status | Planned |
 | Anything else | `declarative` source: map any MCP tool's JSON with config only | Working |
@@ -239,6 +250,7 @@ The calendar source is only config. Any MCP server can become a source the same 
 - **Secrets stay local:** `secrets.env` and `oauth/*.json` have mode 600. The config holds only `${NAME}`
   references. `doctor` warns when the files can be read by other users.
 - **Agent hooks** print nothing, always exit 0, never store your prompt, and clip messages to 140 characters.
+  Secrets in agent messages and `run` command lines are masked. The local database is private (mode 600).
 - **Your commands** (actions, automations) are argv arrays without a shell. Card text cannot become a command.
 - **No telemetry.** Network calls go only to the sources you configure.
 - **Demo data is labeled.** The header says `SYNTHETIC SOURCES` whenever any source is synthetic.
@@ -302,6 +314,9 @@ the synthetic data.
 - ✅ Agents and jobs, focus, status line, MCP server
 - ✅ Setup wizard, first-run guide, doctor, OAuth (feature flag), jump, wait/events, snooze until an event, palette,
   keys, themes
+- ✅ Agent status without hooks (`claude agents --json`), Codex hooks, what an agent changed, agents view
+- ✅ Hardening from an audit: stale cards kept when a source fails, reconnect with backoff, safe concurrent
+  hooks, no duplicate notifications across windows
 - Next: test against real GitLab, Jira, Argo CD and Google Calendar
 - Post-deploy health (error counts in logs after a deploy)
 - Model tier 1: summaries and classification (Claude Haiku, optional local model), feedback → rules

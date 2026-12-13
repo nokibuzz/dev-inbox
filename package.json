@@ -15,7 +15,7 @@
     "synthetic-server": "tsx src/synthetic/server.ts",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "TZ=Europe/Belgrade vitest run",
+    "test": "TZ=Europe/Belgrade DEV_INBOX_FEATURE_DISCOVER=off vitest run",
     "start": "node dist/cli.js"
   },
   "license": "Apache-2.0",

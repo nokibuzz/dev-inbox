@@ -4,7 +4,18 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { configPath, devInboxHome, loadConfig, type AppConfig } from '../config.js';
 import { featureOn, featureSource } from '../features.js';
-import { hasClaudeHooks, hasCodexNotify, hasStatusLine, type ClaudeSettings } from '../local/install.js';
+import { readRoster } from '../local/discover.js';
+import {
+  CLAUDE_HOOK_EVENTS,
+  hasCodexNotify,
+  hasStatusLine,
+  missingClaudeHooks,
+  missingCodexHooks,
+  missingPaths,
+  ourHookCommands,
+  type ClaudeSettings,
+  type HookSettings,
+} from '../local/install.js';
 import { connect } from '../mcp/connect.js';
 import { INTEGRATIONS } from '../sources/catalog.js';
 import type { SourceConfig } from '../sources/types.js';
@@ -85,8 +96,17 @@ export function localChecks(home = homedir()): Check[] {
   const claudeSettings = readJson(join(home, '.claude', 'settings.json'));
   const claudeFound = existsSync(join(home, '.claude'));
   if (!claudeFound) checks.push({ name: 'claude hooks', state: 'off', detail: 'Claude Code not found · agent status off' });
-  else if (claudeSettings && hasClaudeHooks(claudeSettings)) checks.push({ name: 'claude hooks', state: 'ok', detail: 'agent status on' });
-  else checks.push({ name: 'claude hooks', state: 'off', detail: 'not installed · Claude Code status off' });
+  else {
+    const settings = (claudeSettings ?? {}) as ClaudeSettings;
+    const missing = missingClaudeHooks(settings);
+    const broken = ourHookCommands(settings, 'claude').flatMap((c) => missingPaths(c, existsSync));
+    if (missing.length < CLAUDE_HOOK_EVENTS.length && broken.length)
+      checks.push({ name: 'claude hooks', state: 'fix', detail: `point to a missing file (${broken[0]}) · node or Dev Inbox moved: run dev-inbox wizard` });
+    else if (missing.length === 0) checks.push({ name: 'claude hooks', state: 'ok', detail: 'instant agent status on' });
+    else if (missing.length < CLAUDE_HOOK_EVENTS.length)
+      checks.push({ name: 'claude hooks', state: 'ok', detail: `on · ${missing.length} newer events not added yet (${missing.join(', ')}): dev-inbox wizard adds them` });
+    else checks.push({ name: 'claude hooks', state: 'off', detail: 'not installed (optional: sessions are found without hooks, hooks are instant)' });
+  }
 
   if (claudeFound) {
     checks.push(
@@ -103,12 +123,17 @@ export function localChecks(home = homedir()): Check[] {
   }
 
   const codexToml = join(home, '.codex', 'config.toml');
-  if (!existsSync(join(home, '.codex'))) checks.push({ name: 'codex notify', state: 'off', detail: 'Codex not found · Codex status off' });
+  if (!existsSync(join(home, '.codex'))) checks.push({ name: 'codex', state: 'off', detail: 'Codex not found · Codex status off' });
   else {
     const toml = existsSync(codexToml) ? readFileSync(codexToml, 'utf8') : '';
-    if (hasCodexNotify(toml)) checks.push({ name: 'codex notify', state: 'ok', detail: 'Codex status on' });
-    else if (/^\s*notify\s*=/m.test(toml)) checks.push({ name: 'codex notify', state: 'fix', detail: 'another notify command is set · see dev-inbox setup codex' });
-    else checks.push({ name: 'codex notify', state: 'off', detail: 'not installed · Codex status off' });
+    const hooks = readJson(join(home, '.codex', 'hooks.json')) as HookSettings | undefined;
+    const missing = missingCodexHooks(hooks ?? {});
+    const broken = ourHookCommands(hooks ?? {}, 'codex').flatMap((c) => missingPaths(c, existsSync));
+    if (missing.length === 0 && broken.length) checks.push({ name: 'codex hooks', state: 'fix', detail: `point to a missing file (${broken[0]}) · run dev-inbox wizard` });
+    else if (missing.length === 0) checks.push({ name: 'codex hooks', state: 'ok', detail: 'Codex status on · trust them once in Codex: /hooks' });
+    else if (hasCodexNotify(toml)) checks.push({ name: 'codex notify', state: 'ok', detail: 'turn done only · hooks also show working and approvals: dev-inbox wizard' });
+    else if (/^\s*notify\s*=/m.test(toml)) checks.push({ name: 'codex hooks', state: 'off', detail: 'not installed (another notify command is set) · dev-inbox wizard' });
+    else checks.push({ name: 'codex hooks', state: 'off', detail: 'not installed · Codex status off · dev-inbox wizard' });
   }
 
   const notifier = process.platform === 'darwin' ? 'osascript' : 'notify-send';
@@ -128,7 +153,12 @@ export async function runDoctor(opts: { config?: string; offline?: boolean; time
     checks.push({ name: 'config', state: 'fix', detail: `cannot read: ${err instanceof Error ? err.message : String(err)}` });
     return checks;
   }
-  if (config.synthetic) checks.push({ name: 'config', state: 'off', detail: `none at ${tilde(configPath())} · all sources are SYNTHETIC` });
+  if (config.synthetic)
+    checks.push({
+      name: 'config',
+      state: 'off',
+      detail: config.path ? `${tilde(config.path)} has no sources yet · sources are SYNTHETIC · dev-inbox wizard` : `none at ${tilde(configPath())} · all sources are SYNTHETIC`,
+    });
   else {
     const secrets = join(devInboxHome(), 'secrets.env');
     const loose = existsSync(secrets) && process.platform !== 'win32' && (await import('node:fs')).statSync(secrets).mode & 0o077;
@@ -160,8 +190,20 @@ export async function runDoctor(opts: { config?: string; offline?: boolean; time
   for (const s of configured.filter((x) => !seen.has(x.id))) sourceChecks.push(opts.offline ? Promise.resolve({ name: s.id, state: 'ok', detail: 'configured' }) : checkSource(s, [], opts.timeoutMs ?? 15_000));
   for (const d of disabled.filter((x) => !seen.has(x.id))) sourceChecks.push(Promise.resolve({ name: d.id, state: 'fix', detail: d.reason }));
   checks.push(...(await Promise.all(sourceChecks)));
+  checks.push(await discoveryCheck(config));
   checks.push(...localChecks());
   return checks;
+}
+
+async function discoveryCheck(config: AppConfig): Promise<Check> {
+  if (!featureOn('discover', config.features)) return { name: 'claude sessions', state: 'off', detail: 'discovery off (features.discover)' };
+  try {
+    const found = await readRoster();
+    return { name: 'claude sessions', state: 'ok', detail: `${found.length} active · found without hooks (claude agents --json)` };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return { name: 'claude sessions', state: 'off', detail: code === 'ENOENT' ? 'claude not on PATH' : 'needs Claude Code 2.1.139 or newer (claude agents --json)' };
+  }
 }
 
 export async function doctorCommand(args: string[], config?: string): Promise<number> {

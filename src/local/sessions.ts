@@ -1,5 +1,6 @@
 import { basename } from 'node:path';
 import type { InboxItem, SessionInfo, SessionState } from '../core/item.js';
+import { formatChanges } from './changes.js';
 
 /**
  * Local sessions: coding agents (via their hooks or the MCP server) and commands started with
@@ -19,8 +20,9 @@ const STALE_MS: Record<SessionState, number> = { working: 6 * HOURS, waiting: 24
 
 export function isLive(s: SessionRow, now: Date, pidAlive: (pid: number) => boolean = defaultPidAlive): boolean {
   if (now.getTime() - new Date(s.updatedAt).getTime() > STALE_MS[s.state]) return false;
-  // A job whose process is gone while "working" was killed without reporting.
-  if (s.kind === 'job' && s.state === 'working' && s.pid && !pidAlive(s.pid)) return false;
+  // A job or agent whose process is gone while "working" or "waiting" was killed without reporting.
+  // (Agents have a pid when Claude Code's session list reported them.)
+  if ((s.state === 'working' || s.state === 'waiting') && s.pid && !pidAlive(s.pid)) return false;
   return true;
 }
 
@@ -47,7 +49,7 @@ export function sessionItems(sessions: SessionRow[]): InboxItem[] {
       createdAt: s.since,
       mine: true,
       status: s.state,
-      ref: s.kind === 'job' ? s.command : `${s.tool} · ${where(s)}`,
+      ref: s.kind === 'job' ? s.command : [`${s.tool} · ${where(s)}`, s.changes?.for === s.since ? formatChanges(s.changes) : undefined].filter(Boolean).join(' · '),
       keys: [`session:${s.id}`],
       session: {
         tool: s.tool,
@@ -58,6 +60,7 @@ export function sessionItems(sessions: SessionRow[]): InboxItem[] {
         command: s.command,
         exitCode: s.exitCode,
         location: s.location,
+        changes: s.changes,
         startedAt: s.startedAt,
         since: s.since,
       },

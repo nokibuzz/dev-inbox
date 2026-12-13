@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -5,13 +6,25 @@ import { stdin, stdout } from 'node:process';
 import { Writable } from 'node:stream';
 import { createInterface, type Interface } from 'node:readline/promises';
 import { configPath, devInboxHome, type AppConfig } from '../config.js';
-import { addClaudeHooks, addCodexNotify, addStatusLine, hasClaudeHooks, hasCodexNotify, type ClaudeSettings } from '../local/install.js';
+import {
+  addClaudeHooks,
+  addCodexHooks,
+  addStatusLine,
+  claudeEventsFor,
+  hasCodexNotify,
+  missingClaudeHooks,
+  missingCodexHooks,
+  ourHookCommands,
+  updateHookCommand,
+  type ClaudeSettings,
+  type HookSettings,
+} from '../local/install.js';
 import { featureOn } from '../features.js';
 import { argocdSource, githubSource, gitlabSource, googleCalendarSource, INTEGRATIONS, jiraSource } from '../sources/catalog.js';
 import type { SourceConfig } from '../sources/types.js';
 import { writeSecrets } from '../secrets.js';
 import { formatDoctor, runDoctor } from './doctor.js';
-import { selfCommand, splitCmd } from './setup.js';
+import { selfCommand } from './setup.js';
 
 /**
  * `dev-inbox wizard` (alias `init`): a step-by-step setup. It asks which tools you use, asks for tokens (hidden input),
@@ -187,9 +200,25 @@ export async function initCommand(args: string[] = []): Promise<number> {
       if (existsSync(claudeSettingsPath) && !readJsonFile(claudeSettingsPath)) console.log('  ~/.claude/settings.json is not valid JSON. Skipped. Use: dev-inbox setup claude');
       else {
         const changed: string[] = [];
-        if (hasClaudeHooks(settings)) console.log('  ✓ Claude Code hooks already installed.');
-        else if (await p.yes('Add Dev Inbox hooks to Claude Code? (shows when an agent waits for you; hook prints nothing)', true)) {
-          const r = addClaudeHooks(settings, `${self} hook claude`);
+        const stale = ourHookCommands(settings, 'claude').filter((c) => c !== `${self} hook claude`);
+        if (stale.length && (await p.yes(`Point the Claude Code hooks to this install (${self})? Now: ${stale[0]}`, true))) {
+          settings = updateHookCommand(settings, `${self} hook claude`, 'claude') as ClaudeSettings;
+          changed.push('hook command');
+        }
+        // Older Claude Code may not know the newer events: add only the ones its version has.
+        const events = claudeEventsFor(claudeVersion());
+        const missing = missingClaudeHooks(settings, events);
+        console.log(dim('  Claude Code 2.1.139+ already reports its sessions to Dev Inbox without hooks. Hooks make it instant and add detail.'));
+        if (missing.length === 0) console.log('  ✓ Claude Code hooks already installed.');
+        else if (
+          await p.yes(
+            missing.length < events.length
+              ? `Add the ${missing.length} new hook events (${missing.join(', ')})?`
+              : 'Add Dev Inbox hooks to Claude Code? (instant "waiting for you"; the hook prints nothing)',
+            true,
+          )
+        ) {
+          const r = addClaudeHooks(settings, `${self} hook claude`, events);
           settings = r.settings;
           changed.push(`hooks: ${r.added.join(', ')}`);
         }
@@ -207,17 +236,30 @@ export async function initCommand(args: string[] = []): Promise<number> {
       if (await p.yes('Let Claude Code ask Dev Inbox what needs you (MCP server)?', false)) notes.push(`Run: claude mcp add --scope user dev-inbox -- ${self} mcp`);
     } else console.log(dim('  Claude Code not found. Skipped.'));
 
-    const codexToml = join(home, '.codex', 'config.toml');
     if (existsSync(join(home, '.codex'))) {
-      const toml = existsSync(codexToml) ? readFileSync(codexToml, 'utf8') : '';
-      if (hasCodexNotify(toml)) console.log('  ✓ Codex notify already installed.');
-      else if (await p.yes('Report Codex turns to Dev Inbox (notify in ~/.codex/config.toml)?', true)) {
-        const r = addCodexNotify(toml, [...splitCmd(self), 'hook', 'codex']);
-        if (r.conflict) console.log('  Codex already has another notify command. Left as is. See: dev-inbox setup codex');
-        else if (r.added) {
-          const bak = backup(codexToml);
-          writeFileSync(codexToml, r.toml);
-          console.log(`  ✓ Updated ~/.codex/config.toml${bak ? dim(`  backup: ${bak.replace(home, '~')}`) : ''}`);
+      // Codex hooks report working, waiting for approval and done. The older `notify` only reports "turn done".
+      const hooksPath = join(home, '.codex', 'hooks.json');
+      const current = readJsonFile<HookSettings>(hooksPath);
+      if (existsSync(hooksPath) && !current) console.log('  ~/.codex/hooks.json is not valid JSON. Skipped.');
+      else {
+        let codexHooks: HookSettings = current ?? {};
+        const staleCodex = ourHookCommands(codexHooks, 'codex').filter((c) => c !== `${self} hook codex`);
+        if (staleCodex.length && (await p.yes(`Point the Codex hooks to this install (${self})?`, true))) {
+          codexHooks = updateHookCommand(codexHooks, `${self} hook codex`, 'codex');
+          const bak = backup(hooksPath);
+          writeFileSync(hooksPath, `${JSON.stringify(codexHooks, null, 2)}\n`);
+          console.log(`  ✓ Updated the hook command in ~/.codex/hooks.json${bak ? dim(`  backup: ${bak.replace(home, '~')}`) : ''}`);
+        }
+        const missing = missingCodexHooks(codexHooks);
+        if (missing.length === 0) console.log('  ✓ Codex hooks already installed.');
+        else if (await p.yes('Add Dev Inbox hooks to Codex? (working, waiting for approval, done; in ~/.codex/hooks.json)', true)) {
+          const r = addCodexHooks(codexHooks, `${self} hook codex`);
+          const bak = backup(hooksPath);
+          writeFileSync(hooksPath, `${JSON.stringify(r.settings, null, 2)}\n`);
+          console.log(`  ✓ Updated ~/.codex/hooks.json (${r.added.join(', ')})${bak ? dim(`  backup: ${bak.replace(home, '~')}`) : ''}`);
+          notes.push('In Codex, open /hooks once and trust the Dev Inbox hooks. Codex runs new hooks only after you trust them.');
+          const toml = existsSync(join(home, '.codex', 'config.toml')) ? readFileSync(join(home, '.codex', 'config.toml'), 'utf8') : '';
+          if (hasCodexNotify(toml)) notes.push('Codex also has the older Dev Inbox notify line in ~/.codex/config.toml. The hooks replace it: you can remove that line.');
         }
       }
     } else console.log(dim('  Codex not found. Skipped.'));
@@ -252,4 +294,12 @@ export async function initCommand(args: string[] = []): Promise<number> {
   dev-inbox doctor           check what works and what is off
   dev-inbox demo             a 1-minute preview with fake agents`);
   return 0;
+}
+
+function claudeVersion(): string | undefined {
+  try {
+    return execFileSync('claude', ['--version'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch {
+    return undefined;
+  }
 }

@@ -60,12 +60,14 @@ export function guideSteps(synthetic: boolean): GuideStep[] {
     {
       title: 'Your agents and commands',
       lines: [
-        'The lines at the top show your Claude Code and Codex sessions: ● working, ◐ waiting, ✓ done.',
+        'The lines at the top show your Claude Code and Codex sessions: ● working, ◐ waiting, ✓ done, ✗ failed.',
+        'Claude Code sessions show up by themselves. Hooks (/wizard) make it instant and add Codex.',
         'A session that needs your permission is NEEDS YOU NOW, with a desktop notification.',
+        'A finished agent shows what it changed: branch, files, +/− lines.',
+        'a            all agents and jobs, also the working ones',
         'g            jump to that agent\'s terminal (tmux, iTerm2, WezTerm, kitty, VS Code)',
         '',
         'dev-inbox run -- npm test     runs as usual; a failure becomes a card',
-        '/wizard installs the Claude Code and Codex hooks for you.',
       ],
     },
     {

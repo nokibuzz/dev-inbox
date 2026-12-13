@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import type { OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
@@ -57,6 +57,8 @@ export class NotSignedInError extends Error {
 export class FileOAuthProvider implements OAuthClientProvider {
   private data: Stored;
   private expectedState?: string;
+  /** `savedAt` of the tokens this process last handed to the SDK. */
+  private usedSavedAt?: string;
 
   constructor(
     readonly sourceId: string,
@@ -78,8 +80,11 @@ export class FileOAuthProvider implements OAuthClientProvider {
   private save() {
     const path = oauthPath(this.sourceId);
     mkdirSync(join(devInboxHome(), 'oauth'), { recursive: true, mode: 0o700 });
-    writeFileSync(path, JSON.stringify(this.data, null, 2), { mode: 0o600 });
-    chmodSync(path, 0o600);
+    // Write and rename: another Dev Inbox process (TUI, cron poll, MCP server) never reads half a file.
+    const tmp = `${path}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, path);
   }
 
   get redirectUrl() {
@@ -117,6 +122,14 @@ export class FileOAuthProvider implements OAuthClientProvider {
   }
 
   tokens() {
+    // Read the file each time: another process may have refreshed the tokens since we started.
+    // Using an old refresh token fails at providers that rotate them.
+    const disk = this.read();
+    if (disk.tokens) {
+      this.data.tokens = disk.tokens;
+      this.data.savedAt = disk.savedAt;
+    }
+    this.usedSavedAt = this.data.savedAt;
     return this.data.tokens;
   }
 
@@ -145,6 +158,15 @@ export class FileOAuthProvider implements OAuthClientProvider {
   }
 
   invalidateCredentials(scope: 'all' | 'client' | 'tokens' | 'verifier' | 'discovery') {
+    if (scope === 'tokens') {
+      // Our refresh lost a race: another process already saved newer tokens. Use them, delete nothing.
+      const disk = this.read();
+      if (disk.tokens && disk.savedAt && disk.savedAt !== this.usedSavedAt) {
+        this.data.tokens = disk.tokens;
+        this.data.savedAt = disk.savedAt;
+        return;
+      }
+    }
     if (scope === 'all' || scope === 'client') delete this.data.client;
     if (scope === 'all' || scope === 'tokens') delete this.data.tokens;
     if (scope === 'all' || scope === 'verifier') delete this.data.verifier;

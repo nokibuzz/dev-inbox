@@ -31,6 +31,8 @@ export interface DeclarativeCall {
   };
   /** Skip result items whose rendered `status` is in this list, e.g. ["cancelled"]. */
   skipStatus?: string[];
+  /** Skip, without a warning, result items that lack this path, e.g. "start.dateTime" for all-day events. */
+  skipWithout?: string;
 }
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : v == null || v === '' ? undefined : String(v));
@@ -64,6 +66,7 @@ export function createDeclarativeAdapter(config: SourceConfig): SourceAdapter {
           return;
         }
         for (const raw of list) {
+          if (call.skipWithout && getPath(raw, call.skipWithout) == null) continue;
           const m = renderDeep(call.map, raw) as Record<string, unknown>;
           const id = str(m.id);
           const title = str(m.title);

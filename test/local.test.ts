@@ -1,3 +1,4 @@
+import { CLAUDE_HOOK_EVENTS } from '../src/local/install.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { describe, expect, it } from 'vitest';
@@ -219,9 +220,13 @@ describe('setup', () => {
   it('prints hooks for every lifecycle event with a quoted command, and edits nothing', () => {
     const text = setupText('claude', '"/usr/bin/node" "/opt/dev inbox/dist/cli.js"');
     const json = JSON.parse(text.slice(text.indexOf('{'))) as { hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>> };
-    expect(Object.keys(json.hooks)).toEqual(['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PermissionRequest', 'Notification', 'Stop', 'SessionEnd']);
+    expect(Object.keys(json.hooks)).toEqual([...CLAUDE_HOOK_EVENTS]);
+    expect(Object.keys(json.hooks)).toEqual(expect.arrayContaining(['PermissionRequest', 'StopFailure', 'SessionEnd']));
     expect(json.hooks.Stop?.[0]?.hooks[0]?.command).toBe('"/usr/bin/node" "/opt/dev inbox/dist/cli.js" hook claude');
-    expect(setupText('codex', '"/usr/bin/node" "/opt/dev inbox/dist/cli.js"')).toContain('notify = ["/usr/bin/node","/opt/dev inbox/dist/cli.js","hook","codex"]');
+    const codex = setupText('codex', '"/usr/bin/node" "/opt/dev inbox/dist/cli.js"');
+    expect(codex).toContain('"PermissionRequest"');
+    expect(codex).toContain('hook codex');
+    expect(codex).toContain('notify = ["/usr/bin/node","/opt/dev inbox/dist/cli.js","hook","codex"]');
     expect(setupText('nope')).toMatch(/^usage/);
   });
 });

@@ -59,10 +59,10 @@ export function createJiraAdapter(config: SourceConfig): SourceAdapter {
           kind: 'approval',
           // The reporter asked for the work, so the reporter waits. If I reported it myself, nobody is blocked
           // on me, but it still needs my approval: keep it as mine.
-          ...(i.fields.reporter.accountId === me?.accountId
+          ...(!i.fields.reporter || i.fields.reporter.accountId === me?.accountId
             ? { mine: true }
             : // `updated` is the best signal Jira search gives for when the ticket entered the status.
-              { waiting: { who: i.fields.reporter.displayName, since: i.fields.updated, for: 'approval' as const } }),
+              { waiting: { who: i.fields.reporter.displayName ?? 'Someone', since: i.fields.updated, for: 'approval' as const } }),
         })),
       ];
     },
@@ -72,13 +72,14 @@ export function createJiraAdapter(config: SourceConfig): SourceAdapter {
 function common(source: string, i: JiraIssue, url: string | undefined) {
   return {
     source,
-    title: i.fields.summary,
+    title: i.fields.summary ?? i.key,
     url,
     project: i.key.split('-')[0],
-    author: i.fields.reporter.displayName,
+    // Team-managed projects often have no priority, and a reporter can be a deleted user (null).
+    author: i.fields.reporter?.displayName,
     createdAt: i.fields.updated,
-    status: i.fields.status.name,
-    priority: i.fields.priority.name,
+    status: i.fields.status?.name,
+    priority: i.fields.priority?.name,
     ref: i.key,
     keys: [`issue:${i.key}`],
   };

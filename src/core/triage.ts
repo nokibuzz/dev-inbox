@@ -45,7 +45,7 @@ function better(a: { item: InboxItem; verdict: Verdict }, b: { item: InboxItem; 
     bucketRank(a.verdict.bucket) - bucketRank(b.verdict.bucket) ||
     a.verdict.rank - b.verdict.rank ||
     waitedMs(b.item, now) - waitedMs(a.item, now) ||
-    b.item.createdAt.localeCompare(a.item.createdAt)
+    (Date.parse(b.item.createdAt ?? '') || 0) - (Date.parse(a.item.createdAt ?? '') || 0)
   );
 }
 

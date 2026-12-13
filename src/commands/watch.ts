@@ -1,5 +1,6 @@
+import { refreshLocal } from '../local/refresh.js';
 import { basename } from 'node:path';
-import type { AppConfig } from '../config.js';
+import { triageOptionsOf, type AppConfig } from '../config.js';
 import type { Bucket } from '../core/rules.js';
 import { triage, type Card } from '../core/triage.js';
 import { isLive, sessionItems, where, type SessionRow } from '../local/sessions.js';
@@ -30,10 +31,11 @@ export async function* watch(config: AppConfig, opts: { now: () => Date; withSou
         result = await pollAll(sources, at);
         polledAt = Date.now();
       }
+      await refreshLocal(local, at, config.features);
       const sessions = local.sessions().filter((s) => isLive(s, at));
       const view =
         opts.withSources && result && state
-          ? applyState(triage([...result.items, ...sessionItems(sessions)], at, undefined, { ...config.rules, people: config.people }), state.list(), at)
+          ? applyState(triage([...result.items, ...sessionItems(sessions)], at, undefined, triageOptionsOf(config)), state.list(), at)
           : undefined;
       yield { at, sessions, view };
       await new Promise((r) => setTimeout(r, opts.localMs ?? 2000));
@@ -93,7 +95,9 @@ export function parseDuration(text: string | undefined): number | undefined {
 }
 
 export function formatEvent(e: InboxEvent): string {
-  const time = e.at.slice(11, 16);
+  // Local wall-clock time: the JSON keeps UTC, the text line is for people.
+  const d = new Date(e.at);
+  const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   switch (e.type) {
     case 'session':
       return `${time} ${e.kind} ${e.tool} · ${e.where}: ${e.state}${e.waitingFor ? ` for ${e.waitingFor}` : ''}${e.exitCode !== undefined ? ` (exit ${e.exitCode})` : ''}`;
@@ -114,10 +118,13 @@ export async function eventsCommand(config: AppConfig, args: string[], now: () =
   process.on('SIGTERM', () => controller.abort());
   let prev: Tick | undefined;
   for await (const tick of watch(config, { now, withSources, signal: controller.signal })) {
-    // The first tick is the baseline; with --initial it is reported as "added".
+    // The first tick is the baseline: nothing is reported, unless --initial reports it as "added".
     // Sources answer a little later than local sessions: the first tick with a view is the card baseline.
-    const baseline = !prev || (tick.view && !prev.view);
-    const events = baseline && !args.includes('--initial') ? diffTicks(prev, { ...tick, view: undefined }) : diffTicks(prev, tick);
+    let events: InboxEvent[];
+    if (args.includes('--initial')) events = diffTicks(prev, tick);
+    else if (!prev) events = [];
+    else if (tick.view && !prev.view) events = diffTicks(prev, { ...tick, view: undefined });
+    else events = diffTicks(prev, tick);
     for (const e of events) console.log(text ? formatEvent(e) : JSON.stringify(e));
     prev = tick;
   }
@@ -150,12 +157,18 @@ export async function waitCommand(config: AppConfig, args: string[], now: () => 
   const started = now();
   let initial: { rule: string; bucket: Bucket } | undefined;
   let seen = false;
+  let told = false;
   try {
     for await (const tick of watch(config, { now, withSources: what === 'card', signal: controller.signal })) {
       if (what !== 'card') {
         const kind = what === 'agent' ? 'agent' : 'job';
-        // Only a state reached after the wait started counts, so an old "done" does not end it at once.
-        const hit = tick.sessions.find((s) => s.kind === kind && (!query || sessionMatches(s, query)) && s.state !== 'working' && new Date(s.since) >= started);
+        const matching = tick.sessions.filter((s) => s.kind === kind && (!query || sessionMatches(s, query)));
+        // A wait for you (or a failure) counts at once. An old "done" does not: you wait for the next stop.
+        const hit = matching.find((s) => s.state === 'waiting' || (s.state !== 'working' && new Date(s.since) >= started) || (s.state === 'failed' && kind === 'agent'));
+        if (!hit && !told) {
+          told = true;
+          console.error(matching.length ? `waiting for ${matching.map((s) => `${s.tool} · ${where(s)} (${s.state})`).join(', ')}…` : `no ${kind} matches${query ? ` "${query}"` : ''} yet; waiting…`);
+        }
         if (hit) {
           console.log(`${hit.kind === 'job' ? `\`${hit.command ?? hit.title}\`` : `${hit.tool} · ${where(hit)}`}: ${hit.state}${hit.waitingFor ? ` for ${hit.waitingFor}` : ''}`);
           return hit.state === 'failed' ? 1 : 0;
@@ -165,6 +178,10 @@ export async function waitCommand(config: AppConfig, args: string[], now: () => 
       if (!tick.view) continue;
       const found = cardsOf(tick.view).find((c) => cardMatches(c.card, query));
       if (found) seen = true;
+      if (!told) {
+        told = true;
+        console.error(found ? `watching ${found.bucket.toUpperCase()}: ${found.card.verdict.reason} · ${found.card.title}` : `no card matches "${query}" yet; waiting…`);
+      }
       if (!initial && found) initial = { rule: found.card.verdict.ruleId, bucket: found.bucket };
       const rule = opt('--rule');
       const bucket = opt('--bucket');

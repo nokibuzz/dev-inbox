@@ -1,3 +1,4 @@
+import type { Changes } from '../local/changes.js';
 import type { TerminalLocation } from '../local/location.js';
 /**
  * Normalized inbox item. Every source adapter maps its own shapes into this; nothing raw leaks past it.
@@ -65,6 +66,8 @@ export interface SessionInfo {
   exitCode?: number;
   /** Terminal pane or tab it runs in, for "jump to agent". */
   location?: TerminalLocation;
+  /** Git state of the agent's directory when it stopped: branch, files, lines. */
+  changes?: Changes;
   startedAt: string;
   /** When the current state began. */
   since: string;
@@ -104,6 +107,8 @@ export interface SourceStats {
   ms: number;
   items: number;
   errors: string[];
+  /** The poll failed and these are the items of the last good poll. */
+  stale?: boolean;
 }
 
 const ISSUE_KEY = /\b[A-Z][A-Z0-9]{1,9}-\d+\b/g;

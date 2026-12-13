@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SessionState, SourceStats } from '../core/item.js';
@@ -23,8 +23,22 @@ export class SqliteStore implements StateStore {
   private db: DatabaseSync;
 
   constructor(path: string) {
-    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
+    if (path !== ':memory:') {
+      // Private: the file holds command lines and agent messages.
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      if (!existsSync(path)) closeSync(openSync(path, 'a', 0o600));
+      else if (process.platform !== 'win32') {
+        try {
+          chmodSync(path, 0o600); // older versions created it 0644
+        } catch {
+          // Not ours to change.
+        }
+      }
+    }
     this.db = new DatabaseSync(path);
+    // First: hooks from several agents open the file at once, and even the schema statements below
+    // need the lock. Without the timeout set first, a concurrent hook fails with "database is locked".
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS card_state (
@@ -40,10 +54,12 @@ export class SqliteStore implements StateStore {
       CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
     // Added after the first release: old files get the column, new ones already have it.
-    try {
-      this.db.exec('ALTER TABLE sessions ADD COLUMN location TEXT');
-    } catch {
-      // Column exists.
+    for (const col of ['location TEXT', 'changes TEXT']) {
+      try {
+        this.db.exec(`ALTER TABLE sessions ADD COLUMN ${col}`);
+      } catch {
+        // Column exists.
+      }
     }
     for (const col of ['until_event TEXT', 'rule_id TEXT']) {
       try {
@@ -52,8 +68,6 @@ export class SqliteStore implements StateStore {
         // Column exists.
       }
     }
-    // Hooks from several agents can write at once; wait instead of failing on a lock.
-    this.db.exec('PRAGMA busy_timeout = 2000;');
   }
 
   /** Inserts or updates a session. `since` moves only when the state changes, so waits are measured right. */
@@ -116,7 +130,12 @@ export class SqliteStore implements StateStore {
         since: String(r.since),
         updatedAt: String(r.updated_at),
         location: r.location == null ? undefined : (JSON.parse(String(r.location)) as SessionRow['location']),
+        changes: r.changes == null ? undefined : (JSON.parse(String(r.changes)) as SessionRow['changes']),
       }));
+  }
+
+  setChanges(id: string, changes: NonNullable<SessionRow['changes']>): void {
+    this.db.prepare('UPDATE sessions SET changes = ? WHERE id = ?').run(JSON.stringify(changes), id);
   }
 
   /** Drops sessions that stopped reporting long ago. */
@@ -143,6 +162,17 @@ export class SqliteStore implements StateStore {
   }
 
   /** Small one-time markers, e.g. "the guide was shown". */
+  /**
+   * True only for the first caller with this key: two open inboxes (a tmux popup and a window) must not
+   * send the same desktop notification twice. Keys older than a day are dropped.
+   */
+  claimOnce(key: string, now: Date): boolean {
+    const k = `once:${key}`;
+    const r = this.db.prepare('INSERT OR IGNORE INTO kv (key, value) VALUES (?, ?)').run(k, JSON.stringify(now.toISOString()));
+    if (Math.random() < 0.05) this.db.prepare("DELETE FROM kv WHERE key LIKE 'once:%' AND value < ?").run(JSON.stringify(new Date(now.getTime() - 86_400_000).toISOString()));
+    return Number(r.changes) === 1;
+  }
+
   flag(name: string): boolean {
     return this.getKv<boolean>(`flag:${name}`) === true;
   }

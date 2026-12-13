@@ -22,7 +22,7 @@ const STALE_MINUTES = 15;
 
 export function formatStatus(input: {
   now: Date;
-  snapshot?: { at: string; cards: Array<{ bucket: string; kind: string }> };
+  snapshot?: { at: string; cards: Array<{ bucket: string; kind: string }>; errors?: string[] };
   sessions: SessionRow[];
   focus?: { startedAt: string; until: string };
 }): StatusLine {
@@ -30,8 +30,11 @@ export function formatStatus(input: {
   const live = input.sessions.filter((s) => isLive(s, input.now));
   const waiting = live.filter((s) => s.kind === 'agent' && s.state === 'waiting');
   const permission = waiting.filter((s) => s.waitingFor === 'permission').length;
-  const failedJobs = live.filter((s) => s.kind === 'job' && s.state === 'failed' && minutesAgo(s.since, input.now) <= 60).length;
-  const now = remote.filter((c) => c.bucket === 'now').length + permission + failedJobs;
+  const failedJobs = live.filter((s) => s.kind === 'job' && s.state === 'failed' && s.exitCode !== 130 && minutesAgo(s.since, input.now) <= 60).length;
+  const failedAgents = live.filter((s) => s.kind === 'agent' && s.state === 'failed' && minutesAgo(s.since, input.now) <= 240).length;
+  const now = remote.filter((c) => c.bucket === 'now').length + permission + failedJobs + failedAgents;
+  // Sources that failed on the last poll: the counts may be old, so say so instead of a calm ▲0.
+  const sourceErrors = new Set((input.snapshot?.errors ?? []).map((e) => e.split(':')[0])).size;
   const today = remote.filter((c) => c.bucket === 'today').length;
   const working = live.filter((s) => s.state === 'working').length;
   const age = input.snapshot ? minutesAgo(input.snapshot.at, input.now) : undefined;
@@ -43,6 +46,7 @@ export function formatStatus(input: {
     working ? `● ${working} working` : '',
     focusLeft !== undefined ? `focus ${focusLeft}m` : '',
     age !== undefined && age > STALE_MINUTES ? `stale ${age}m` : '',
+    sourceErrors ? `⚠ ${sourceErrors} source${sourceErrors > 1 ? 's' : ''} failing` : '',
   ].filter(Boolean);
   return { now, today, agentsWaiting: waiting.length, agentsWorking: working, focusMinutesLeft: focusLeft, snapshotAgeMinutes: age, text: parts.join(' · ') };
 }

@@ -119,13 +119,19 @@ export const jiraSource = (o: { siteUrl: string; cloudId: string; approvalStatus
   options: { cloudId: o.cloudId, siteUrl: o.siteUrl, approvalStatuses: o.approvalStatuses },
 });
 
+/**
+ * Pinned on purpose: this package gets the Argo CD token in its environment, so a new release must not
+ * run unreviewed. Raise the version by hand after reading its changelog.
+ */
+export const ARGOCD_MCP_PACKAGE = 'argocd-mcp@0.9.0';
+
 export const argocdSource = (o: { baseUrl: string; search?: string }): SourceConfig => ({
   id: 'argocd',
   type: 'argocd',
   server: {
     transport: 'stdio',
     command: 'npx',
-    args: ['-y', 'argocd-mcp@latest', 'stdio'],
+    args: ['-y', ARGOCD_MCP_PACKAGE, 'stdio'],
     env: { ARGOCD_BASE_URL: o.baseUrl, ARGOCD_API_TOKEN: '${ARGOCD_TOKEN}', MCP_READ_ONLY: 'true' },
   },
   options: { uiUrl: o.baseUrl, ...(o.search ? { search: o.search } : {}) },
