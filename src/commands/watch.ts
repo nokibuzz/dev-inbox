@@ -65,7 +65,7 @@ export const sessionMatches = (s: SessionRow, q: string) => [s.id, s.tool, s.tit
 export type InboxEvent =
   | { type: 'session'; id: string; kind: string; tool: string; where: string; state: string; waitingFor?: string; detail?: string; exitCode?: number; at: string }
   | { type: 'session.end'; id: string; at: string }
-  | { type: 'card.added' | 'card.changed'; id: string; bucket: Bucket; rule: string; reason: string; title: string; ref?: string; url?: string; at: string }
+  | { type: 'card.added' | 'card.changed'; id: string; bucket: Bucket; rule: string; reason: string; title: string; ref?: string; url?: string; at: string; synthetic?: boolean }
   | { type: 'card.removed'; id: string; title: string; at: string };
 
 /** What changed between two ticks. Pure, so it is easy to test. */
@@ -135,7 +135,8 @@ export async function eventsCommand(config: AppConfig, args: string[], now: () =
     else if (!prev) events = [];
     else if (tick.view && !prev.view) events = diffTicks(prev, { ...tick, view: undefined });
     else events = diffTicks(prev, tick);
-    for (const e of events) console.log(text ? formatEvent(e) : JSON.stringify(e));
+    // Demo data says so in the stream too, so a reader (ViperTerm's panel) can label it.
+    for (const e of events) console.log(text ? formatEvent(e) : JSON.stringify(config.synthetic && e.type.startsWith('card') ? { ...e, synthetic: true } : e));
     prev = tick;
   }
   return 0;
