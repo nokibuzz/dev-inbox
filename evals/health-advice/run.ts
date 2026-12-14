@@ -5,6 +5,7 @@ import { anthropicLlm, DEFAULT_MODELS, healthHypothesis, type Llm } from '../../
 import type { HealthCheck } from '../../src/health/monitor.js';
 import { judge } from '../../src/health/probes.js';
 import { SCENARIOS, type Scenario } from './scenarios.js';
+import { claudeCodeLlm } from './claudeCode.js';
 
 /**
  * Paired eval for post-deploy advice: the same SYNTHETIC scenarios, with and without the model.
@@ -12,7 +13,7 @@ import { SCENARIOS, type Scenario } from './scenarios.js';
  *   B: tier 0 + the tier-3 hypothesis (same verdict; the model only adds a cause).
  * Scored: verdict right (tier 0 decides it in both), and "names the cause": a truth keyword appears in
  * the advice (A: recommendation; B: recommendation + hypothesis + first check). Keyword match is a rough
- * proxy and is reported as such. Usage: npx tsx evals/health-advice/run.ts [--with-model]
+ * proxy and is reported as such. Usage: npx tsx evals/health-advice/run.ts [--with-model [--via=claude-code]]
  */
 const here = dirname(fileURLToPath(import.meta.url));
 const PRICE: Record<string, { in: number; out: number }> = {
@@ -30,6 +31,8 @@ export interface Row {
   advice?: string;
   hypothesis?: string;
   tokens?: { input: number; output: number };
+  /** Reported by the transport (Claude Code CLI), when it reports one. */
+  costUsd?: number;
   ms?: number;
   error?: string;
 }
@@ -68,6 +71,7 @@ export async function runEval(llm?: Llm, model: string = DEFAULT_MODELS.health):
           row.hypothesis = r.value ? `${r.value.hypothesis} First check: ${r.value.first_check}` : undefined;
           row.tokens = r.usage;
           row.ms = r.ms;
+          row.costUsd = (llm as { lastCost?: number }).lastCost;
           row.namesCauseB = names(`${v.recommendation ?? ''} ${row.hypothesis ?? ''}`, s.truth.cause);
         } catch (err) {
           row.error = err instanceof Error ? err.message.slice(0, 200) : String(err);
@@ -84,7 +88,8 @@ export function summarize(rows: Row[], model?: string) {
   const withModel = problems.filter((r) => r.namesCauseB !== undefined);
   const tokens = withModel.reduce((t, r) => ({ input: t.input + (r.tokens?.input ?? 0), output: t.output + (r.tokens?.output ?? 0) }), { input: 0, output: 0 });
   const price = model ? PRICE[model] : undefined;
-  const cost = price ? (tokens.input * price.in + tokens.output * price.out) / 1e6 : undefined;
+  const reported = withModel.every((r) => r.costUsd !== undefined) && withModel.length ? withModel.reduce((n, r) => n + r.costUsd!, 0) : undefined;
+  const cost = reported ?? (price ? (tokens.input * price.in + tokens.output * price.out) / 1e6 : undefined);
   const correctB = withModel.filter((r) => r.namesCauseB).length;
   return {
     scenarios: rows.length,
@@ -105,8 +110,10 @@ export function summarize(rows: Row[], model?: string) {
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const withModel = process.argv.includes('--with-model');
   const model = process.argv.find((a) => a.startsWith('--model='))?.slice(8) ?? DEFAULT_MODELS.health;
+  const viaCli = process.argv.includes('--via=claude-code');
   let llm: Llm | undefined;
-  if (withModel) {
+  if (withModel && viaCli) llm = claudeCodeLlm();
+  else if (withModel) {
     try {
       llm = await anthropicLlm({ timeoutMs: 60_000 });
     } catch (err) {
@@ -115,7 +122,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   }
   const rows = await runEval(llm, model);
   const summary = summarize(rows, llm ? model : undefined);
-  const out = { at: new Date().toISOString(), synthetic: true, condition: llm ? `tier0+${model}` : 'tier0', summary, rows };
+  const out = { at: new Date().toISOString(), synthetic: true, condition: llm ? `tier0+${model}` : 'tier0', transport: llm ? (viaCli ? 'claude-code-cli' : 'anthropic-sdk') : undefined, summary, rows };
   mkdirSync(join(here, 'results'), { recursive: true });
   const file = join(here, 'results', `${out.at.slice(0, 10)}-${out.condition}.json`);
   writeFileSync(file, `${JSON.stringify(out, null, 2)}\n`);

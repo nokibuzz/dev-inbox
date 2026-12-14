@@ -56,5 +56,6 @@ human for risky calls.
   covered by tests.
 - Loki is read with at most 100 lines per window. Rates are floors when the limit is hit, and a signature that
   was outside the last 100 baseline lines can look new.
-- The model condition of the eval has not run yet (no credentials on the build machine). The README and the
-  report say so.
+- The model condition ran on 2026-12-14 through the Claude Code CLI, not the SDK path (no API credentials
+  on the build machine): 4/5 causes named with rules only, 5/5 with Opus 5.5, $0.097 for 5 calls. The one
+  gain is the latency-only case, where the cause is in the change title. See the eval report.

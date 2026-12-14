@@ -434,7 +434,8 @@ the synthetic data.
 - ✅ Daily flow: timeline, standup, morning brief, end-of-day summary
 - ✅ Post-deploy health: Prometheus, Loki, Sentry, HTTP, compared with before the deploy, with advice
 - ✅ Model tiers behind a flag (off): explain a card (Haiku), a cause for health problems (Opus); paired eval
-  harness ([evals/health-advice](evals/health-advice/REPORT.md), model run not done yet)
+  ([evals/health-advice](evals/health-advice/REPORT.md): advice names the cause in 4/5 synthetic problems
+  with rules only, 5/5 with Opus 5.5, $0.019 per correct answer)
 - Next: test against real GitLab, Jira, Argo CD, Google Calendar, Grafana and Sentry
 - Learned suggestions from what you mark done or snooze; plain-language rules
 - GIF, `npx` release

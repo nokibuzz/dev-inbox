@@ -1,0 +1,115 @@
+{
+  "at": "2026-12-14T00:05:39.217Z",
+  "synthetic": true,
+  "condition": "tier0+claude-opus-5-5",
+  "transport": "claude-code-cli",
+  "summary": {
+    "scenarios": 8,
+    "verdictRight": 8,
+    "falseAlarms": 0,
+    "problemScenarios": 5,
+    "namesCauseA": 4,
+    "namesCauseB": 5,
+    "modelCalls": 5,
+    "modelErrors": 0,
+    "tokens": {
+      "input": 7767,
+      "output": 2984
+    },
+    "costUsd": 0.09744,
+    "costPerCorrectB": 0.019488,
+    "msMedian": 7010
+  },
+  "rows": [
+    {
+      "id": "new-exception-in-sentry",
+      "verdict": "problem",
+      "verdictRight": true,
+      "advice": "Start with Sentry PAYW-7 in com.acme.settlement.SettlementWriter.flush: it first appeared after this deploy. Compare with the change (6 files). If it keeps getting worse, consider a rollback (your decision: Dev Inbox changes nothing).",
+      "namesCauseA": true,
+      "hypothesis": "The new batched settlement write path from PAY-112 probably inserts settlement rows that already exist. One likely way: a batch gets retried, or overlaps with a previous batch, and re-inserts the same keys without upsert or idempotency handling. Either way it hits the unique constraint on the settlement table (the name is cut off in the findings), and the whole batch fails. First check: Open Sentry issue PAYW-7 and read the full exception message. It names the constraint and the duplicate key value. Then check whether a settlement row with that key already existed before Batch 84700 ran, and whether it came from an earlier batch, a retry, or the old per-row write path. If not, the duplicate is inside one batch, which would mean the new batching code isn't deduplicating its input.",
+      "tokens": {
+        "input": 1620,
+        "output": 556
+      },
+      "ms": 7010,
+      "costUsd": 0.024072,
+      "namesCauseB": true
+    },
+    {
+      "id": "new-log-line-no-sentry",
+      "verdict": "problem",
+      "verdictRight": true,
+      "advice": "Start with the new error \"ERROR HikariPool-1 - Connection is not available, request timed out after 30000ms\": it was not in the logs before the deploy. Compare with the change (3 files). If it keeps getting worse, consider a rollback (your decision: Dev Inbox changes nothing).",
+      "namesCauseA": true,
+      "hypothesis": "My best guess is that ORD-41's change to load order lines in parallel makes each request hold several database connections at once. That likely uses up the HikariPool-1 connection pool, so requests wait for a connection, time out after 30 s and fail. This would explain the higher error rate. First check: Look at the 3 changed files in ORD-41. Check how many parallel tasks one request can start and whether each one takes its own DB connection. Compare that with HikariPool-1's maximum pool size. If you have pool metrics (active, pending or waiting connections), check whether the pool was full after 10:00 on 2026-12-13.",
+      "tokens": {
+        "input": 1545,
+        "output": 445
+      },
+      "ms": 5355,
+      "costUsd": 0.015168,
+      "namesCauseB": true
+    },
+    {
+      "id": "latency-only-new-downstream-call",
+      "verdict": "problem",
+      "verdictRight": true,
+      "advice": "Latency went up: look for a slower query or a slower downstream call in the change. Compare with the change (4 files). If it keeps getting worse, consider a rollback (your decision: Dev Inbox changes nothing).",
+      "namesCauseA": false,
+      "hypothesis": "The currency conversion call added to the checkout summary in CHK-77 probably makes requests wait on a slow outside service, adding about 250 ms per request without causing failures. First check: Look at latency per endpoint on svc-prod since 2026-12-13T10:00Z. Check whether the increase is limited to the checkout summary and whether its traces show about 250 ms spent on the currency conversion call. If latency rose evenly across all endpoints, the hypothesis is likely wrong.",
+      "tokens": {
+        "input": 1530,
+        "output": 966
+      },
+      "ms": 10016,
+      "costUsd": 0.025468,
+      "namesCauseB": true
+    },
+    {
+      "id": "existing-error-grew",
+      "verdict": "problem",
+      "verdictRight": true,
+      "advice": "No new error, but \"ERROR RatesClient - SocketTimeoutException: Read timed out (rates provider)\" got more frequent (5× before, 31× after): start there. Compare with the change (1 files). If it keeps getting worse, consider a rollback (your decision: Dev Inbox changes nothing).",
+      "namesCauseA": true,
+      "hypothesis": "The shorter timeout for the rates provider (RATE-9) is probably now below the provider's normal response time for some requests. Those calls would end in read timeouts instead of finishing, which would explain why the error rate went up. First check: Look at the rates provider's response-time distribution (for example p95/p99) from before the deploy and compare it with the new timeout value in the RATE-9 change. If a real share of normal responses took longer than the new timeout, that confirms the hypothesis. Also check whether the provider itself got slower after 10:00, because that would point to the provider rather than the change.",
+      "tokens": {
+        "input": 1557,
+        "output": 442
+      },
+      "ms": 5123,
+      "costUsd": 0.015203999999999999,
+      "namesCauseB": true
+    },
+    {
+      "id": "health-endpoint-down",
+      "verdict": "problem",
+      "verdictRight": true,
+      "advice": "The health endpoint fails: check the pod logs and readiness first. Compare with the change (2 files). If it keeps getting worse, consider a rollback (your decision: Dev Inbox changes nothing).",
+      "namesCauseA": true,
+      "hypothesis": "My best guess: after OPS-81 (\"Move config to a new secret store\"), svc-prod can't load some or all of its config or secrets. The cause could be a wrong path or key name, missing access to the new store, or the store being unreachable. That would leave the service half-working: the health check fails and many requests fail, but nothing new shows up in logs or Sentry. The findings don't prove any of this. It's an inference from the change title plus the pattern of signals. First check: Look at the actual body of the 503 from svc-prod's health endpoint, or the readiness check details if there are any, and see which dependency or config check it says is failing. Then confirm, read-only, that the service in svc-prod can reach the new secret store and is allowed to read the keys that OPS-81's 2 changed files point to. Also note that \"no new error lines\" and \"no new Sentry issues\" could mean the service fails before logging or Sentry starts up, possibly because their own settings, like the Sentry DSN, moved to the new store too. So also check whether svc-prod is still sending any logs or Sentry events at all since 2026-12-13T10:00:00Z.",
+      "tokens": {
+        "input": 1515,
+        "output": 575
+      },
+      "ms": 8295,
+      "costUsd": 0.017528,
+      "namesCauseB": true
+    },
+    {
+      "id": "healthy-quiet",
+      "verdict": "ok",
+      "verdictRight": true
+    },
+    {
+      "id": "healthy-old-error-steady",
+      "verdict": "ok",
+      "verdictRight": true
+    },
+    {
+      "id": "tiny-rate-under-floor",
+      "verdict": "ok",
+      "verdictRight": true
+    }
+  ]
+}
