@@ -319,6 +319,13 @@ dev-inbox feature oauth off            # saved in config.json
 DEV_INBOX_FEATURE_OAUTH=off dev-inbox  # this run only (the environment wins)
 ```
 
+**No access to a source?** Turn it off. `doctor` then lists it as off, not as broken, and the rest keeps working.
+
+```bash
+dev-inbox source                       # on/off per configured source
+dev-inbox source argocd off            # saved in config.json; `on` brings it back
+```
+
 ### A source without code
 
 The calendar source is only config. Any MCP server can become a source the same way:

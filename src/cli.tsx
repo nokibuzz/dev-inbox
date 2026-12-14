@@ -14,6 +14,7 @@ usage:
   dev-inbox demo                                            1-minute preview with fake agents and jobs
   dev-inbox login <source> | logout <source>                OAuth sign-in (e.g. Google Calendar), opens a browser
   dev-inbox feature [name] [on|off]                         list or switch feature flags (oauth)
+  dev-inbox source [id] [on|off]                            list sources, or turn off one you cannot access
   dev-inbox status [--json|--xbar] [--config file]          one line for tmux, starship, Claude Code, or the menu bar
   dev-inbox run [--title name] -- <command> [args]          run a command and report it to the inbox
   dev-inbox wait <agent|job|card> [match] [--timeout 30m]   block until it happens; for scripts: wait agent api && say done
@@ -179,6 +180,12 @@ switch (command) {
   case 'logout': {
     const { logoutCommand } = await import('./commands/login.js');
     process.exit(logoutCommand(rest));
+  }
+  // falls through (process.exit)
+  case 'source':
+  case 'sources': {
+    const { sourceCommand } = await import('./commands/source.js');
+    process.exit(sourceCommand(rest));
   }
   // falls through (process.exit)
   case 'feature':

@@ -163,6 +163,8 @@ export async function tuiCommand(config: AppConfig, opts: { once: boolean; now: 
       activity={(from, to) => [...state.activity(from, to), ...local.activity(from, to)]}
       explain={featureOn('ai', config.features) ? (card) => explainText(card, now(), config.ai) : undefined}
     />,
+    // Full screen like htop or vim: a resize redraws one frame instead of stacking old frames above it.
+    { alternateScreen: true },
   );
   await app.waitUntilExit();
   clearInterval(discoverTimer);

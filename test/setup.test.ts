@@ -1,7 +1,7 @@
-import { mkdtempSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { formatDoctor, localChecks } from '../src/commands/doctor.js';
 import { loadConfig, missingEnv } from '../src/config.js';
 import { addClaudeHooks, addCodexNotify, addStatusLine, CLAUDE_HOOK_EVENTS, hasClaudeHooks, hasCodexNotify } from '../src/local/install.js';
@@ -77,6 +77,27 @@ describe('secrets and config', () => {
     writeFileSync(join(dir, 'config.json'), JSON.stringify({ sources: [] }));
     expect((await loadConfig()).synthetic).toBe(false);
     expect((await loadConfig(undefined, { demo: true })).synthetic).toBe(true);
+  });
+});
+
+describe('source on/off', () => {
+  it('turns a source off and on again in config.json', async () => {
+    const { sourceCommand } = await import('../src/commands/source.js');
+    const file = join(tmp(), 'config.json');
+    writeFileSync(file, JSON.stringify({ sources: [{ id: 'argocd', type: 'argocd', server: {} }] }));
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(sourceCommand(['argocd', 'off'], file)).toBe(0);
+      expect(JSON.parse(readFileSync(file, 'utf8')).sources[0].enabled).toBe(false);
+      expect(sourceCommand(['argocd', 'on'], file)).toBe(0);
+      expect(JSON.parse(readFileSync(file, 'utf8')).sources[0].enabled).toBeUndefined();
+      expect(sourceCommand(['nope', 'off'], file)).toBe(1);
+      expect(sourceCommand(['argocd', 'maybe'], file)).toBe(2);
+    } finally {
+      log.mockRestore();
+      err.mockRestore();
+    }
   });
 });
 

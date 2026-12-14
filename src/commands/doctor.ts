@@ -182,7 +182,13 @@ export async function runDoctor(opts: { config?: string; offline?: boolean; time
     } else if (off) {
       seen.add(off.id);
       const state: CheckState = /disabled|feature off/.test(off.reason) ? 'off' : 'fix';
-      sourceChecks.push(Promise.resolve({ name: integration.id, state, detail: `${off.reason} · ${integration.feature} off` }));
+      const detail =
+        off.reason === 'disabled in config'
+          ? `turned off · on again: dev-inbox source ${off.id} on`
+          : / not set$/.test(off.reason)
+            ? `${off.reason} · ${integration.feature} off · no access? dev-inbox source ${off.id} off`
+            : `${off.reason} · ${integration.feature} off`;
+      sourceChecks.push(Promise.resolve({ name: integration.id, state, detail }));
     } else {
       sourceChecks.push(Promise.resolve({ name: integration.id, state: 'off', detail: integration.unavailable ? `not available: ${integration.unavailable}` : `not set up · ${integration.feature} off` }));
     }
