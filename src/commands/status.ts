@@ -1,6 +1,7 @@
 import { loadConfig } from '../config.js';
 import { focusActive } from '../core/focus.js';
 import { isLive, type SessionRow } from '../local/sessions.js';
+import type { Snapshot } from '../store/snapshot.js';
 import { minutesAgo, openLocal, openState } from './common.js';
 
 /**
@@ -51,12 +52,44 @@ export function formatStatus(input: {
   return { now, today, agentsWaiting: waiting.length, agentsWorking: working, focusMinutesLeft: focusLeft, snapshotAgeMinutes: age, text: parts.join(' · ') };
 }
 
+/**
+ * SwiftBar / xbar format: the first line is the menu-bar title, then a dropdown. Card text is cleaned of
+ * `|` (the field separator) and new lines, so a ticket title cannot add menu actions.
+ */
+/** bash="/path/node" param1="/path/cli.js": how SwiftBar and xbar run a command on click. */
+function openParams(self: string): string {
+  const argv = [...self.matchAll(/"((?:[^"\\]|\\.)*)"|(\S+)/g)].map((m) => m[1] ?? m[2]!);
+  return [`bash="${argv[0]}"`, ...argv.slice(1).map((a, i) => `param${i + 1}="${a}"`)].join(' ');
+}
+
+export function formatXbar(line: StatusLine, input: { snapshot?: Snapshot; sessions: SessionRow[]; now: Date; self: string }): string {
+  const clean = (t: string) => t.replace(/[|\r\n]+/g, ' ').slice(0, 90);
+  const cards = input.snapshot?.cards ?? [];
+  const out = [`${line.now ? `▲${line.now}` : '✓'}${line.agentsWaiting ? ` ◐${line.agentsWaiting}` : ''}${line.agentsWorking ? ` ●${line.agentsWorking}` : ''} | ${line.now ? 'color=#d0021b' : ''}`.trim(), '---'];
+  for (const bucket of ['now', 'today'] as const) {
+    const list = cards.filter((c) => c.bucket === bucket).slice(0, 8);
+    if (!list.length) continue;
+    out.push(`${bucket === 'now' ? 'NEEDS YOU NOW' : 'TODAY'} | size=11`);
+    for (const c of list) out.push(`${clean(c.reason)} · ${clean(c.title)}${c.url && /^https?:\/\//.test(c.url) ? ` | href=${c.url}` : ''}`);
+  }
+  const waiting = input.sessions.filter((s) => isLive(s, input.now) && s.state === 'waiting');
+  if (waiting.length) {
+    out.push('AGENTS WAITING | size=11');
+    for (const s of waiting.slice(0, 6)) out.push(`◐ ${clean(s.title)} (${s.waitingFor ?? 'input'})`);
+  }
+  out.push('---', `${clean(line.text)} | size=11`, `Open the inbox | ${openParams(input.self)} terminal=true`, 'Refresh | refresh=true');
+  return out.join('\n');
+}
+
 export async function statusCommand(args: string[], configPath?: string): Promise<void> {
   const config = await loadConfig(configPath);
   const [local, state] = await Promise.all([openLocal(), openState(config)]);
   const fixed = process.env.DEV_INBOX_NOW ? new Date(process.env.DEV_INBOX_NOW) : new Date();
   const line = formatStatus({ now: fixed, snapshot: state.snapshot(), sessions: local.sessions(), focus: local.focus() });
+  if (args.includes('--xbar')) {
+    const { selfCommand } = await import('./setup.js');
+    console.log(formatXbar(line, { snapshot: state.snapshot(), sessions: local.sessions(), now: fixed, self: selfCommand() }));
+  } else console.log(args.includes('--json') ? JSON.stringify(line) : line.text);
   local.close();
   state.close();
-  console.log(args.includes('--json') ? JSON.stringify(line) : line.text);
 }

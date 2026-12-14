@@ -1,7 +1,7 @@
 import type { InboxItem, SourceStats } from '../core/item.js';
 import { connect, type McpConnection } from '../mcp/connect.js';
 import { createAdapter } from './registry.js';
-import type { SourceAdapter, SourceConfig } from './types.js';
+import type { CallOptions, SourceAdapter, SourceConfig } from './types.js';
 
 export interface ConnectedSource {
   adapter: SourceAdapter;
@@ -102,15 +102,21 @@ export async function pollSource(s: ConnectedSource, now: Date): Promise<{ items
       .poll({
         now,
         warn: (m) => stats.errors.push(m),
-        async call<T>(tool: string, args: Record<string, unknown> = {}) {
+        async call<T>(tool: string, args: Record<string, unknown> = {}, opts: CallOptions = {}) {
           stats.toolCalls++;
           try {
             const { value, bytes } = await s.conn.callJson<T>(tool, args);
             stats.bytes += bytes;
             return value;
           } catch (err) {
-            failed++;
             const why = message(err);
+            if (opts.optional && !CONNECTION_LOST.test(why)) {
+              // Not an error: kept as a note (doctor and --once show notes; the status line does not).
+              stats.notes ??= [];
+              if (!stats.notes.some((e) => e.startsWith(`${tool}:`))) stats.notes.push(`${tool}: ${why}`);
+              return undefined;
+            }
+            failed++;
             stats.errors.push(why);
             if (CONNECTION_LOST.test(why) && !s.down) markDown(s, why);
             return undefined;

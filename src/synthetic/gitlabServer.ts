@@ -84,6 +84,24 @@ export function createSyntheticGitlabServer(opts: SyntheticOptions): McpServer {
   );
 
   server.registerTool(
+    'get_merge_request',
+    {
+      description: 'Get one merge request with its size (changes_count) and head pipeline.',
+      inputSchema: { project_id: z.union([z.number(), z.string()]), merge_request_iid: z.number() },
+      annotations: readOnly,
+    },
+    async ({ project_id, merge_request_iid }) => {
+      const mr = data.mergeRequests.find((m) => String(m.project_id) === String(project_id) && m.iid === merge_request_iid);
+      if (!mr) return { content: [{ type: 'text' as const, text: '404 Merge Request Not Found' }], isError: true };
+      // Deterministic sizes: a few small MRs, one big one.
+      const files = [3, 12, 5, 2, 41, 7, 1, 9][mr.iid % 8]!;
+      const pipeline = data.pipelines.find((p) => p.sha === mr.sha);
+      const ci = pipeline?.status ?? (mr.detailed_merge_status === 'ci_must_pass' ? 'failed' : 'success');
+      return json({ ...mr, changes_count: String(files), head_pipeline: { status: ci } });
+    },
+  );
+
+  server.registerTool(
     'get_user',
     { description: 'Get the current user.', inputSchema: {}, annotations: readOnly },
     async () => json(data.me),

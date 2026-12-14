@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import type { InboxItem, SessionInfo, SessionState } from '../core/item.js';
+import { refKey, type InboxItem, type SessionInfo, type SessionState } from '../core/item.js';
 import { formatChanges } from './changes.js';
 
 /**
@@ -50,7 +50,8 @@ export function sessionItems(sessions: SessionRow[]): InboxItem[] {
       mine: true,
       status: s.state,
       ref: s.kind === 'job' ? s.command : [`${s.tool} · ${where(s)}`, s.changes?.for === s.since ? formatChanges(s.changes) : undefined].filter(Boolean).join(' · '),
-      keys: [`session:${s.id}`],
+      // The branch links a finished agent to its MR: one card for "agent done → MR → CI".
+      keys: [`session:${s.id}`, ...[s.changes?.repo ? refKey(s.changes.root ?? s.cwd, s.changes.branch) : undefined].filter((k): k is string => !!k)],
       session: {
         tool: s.tool,
         state: s.state,

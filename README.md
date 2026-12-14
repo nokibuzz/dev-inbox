@@ -9,32 +9,35 @@ Dev Inbox answers three questions, all in one place:
 2. **Did something of mine break?** Your pipeline, your merge after it reached `main`, the Argo CD app that runs
    your commit, and the long command you started an hour ago.
 3. **What is my day?** Today's meetings, with the MRs and tickets you should look at before each one.
+4. **Is my deploy really fine?** After your change goes out, Dev Inbox watches Grafana and Sentry for a while and
+   tells you "healthy, compared with before" or "problem: look here first".
 
 It reads GitLab, Jira, Argo CD and Google Calendar through their official **MCP** servers, merges related
 notifications into one card, and sorts every card into **needs you now**, **today** or **digest**. Every card
 says *why* in one sentence: "Marko P has been waiting 26h for your review".
 
 ```
-Dev Inbox  gitlab 11 · jira 3 · calendar 1 · argocd 1 calls · 38 items → 23 cards · 10:00
+Dev Inbox SYNTHETIC SOURCES  gitlab 20 · jira 3 · calendar 1 · argocd 1 calls · 41 items → 24 cards · 10:00
 
 11:00–11:45 PAY-101 refund idempotency: design review · 3 people · prep: acme/payments-api!10
 ◐ Claude Code · payments-api waiting for permission 2m · Claude needs your permission to use Bash
-✗ `npm test` failed 1m
 
 NEEDS YOU NOW (8)
 › AGENT   Claude Code in payments-api needs your permission (2m)    payments-api
-  JOB     `npm test` failed (exit 1) after 4m                       npm test
+  HEALTH  payments-worker-prod after your deploy: errors 9.3×, ne…  PAY-112: Batch settlement writes +2
   DEPLOY  payments-api-prod is Degraded after your deploy           PAY-99: Cache exchange rates for 60 seconds
   CI      Your pipeline failed on dev.user/pay-102-retry-kafka      PAY-102: Retry Kafka producer on transient… +3
-  REVIEW  Marko P has been waiting 26h for your review              PAY-101: Add idempotency key to refund…
-TODAY (7)
-  MR      Your MR has merge conflicts                               WEB-210: Fix flaky checkout e2e test +1
+  REVIEW  Marko P has been waiting 26h for your review · 5 files …  PAY-101: Add idempotency key to refund…
+TODAY (9)
+  REVIEW  Codex MR to review · 1 file · CI passed                   WEB-220: Show a retry banner when checkout…
+  MR      Waiting 31h for review by marko.p                         PAY-111: Handle a null currency in the…
   DEPLOY  Not deployed 1h after the pipeline passed                 AUTH-30: Upgrade the JWT library
 ```
 
-> **Status: work in progress, not released.** The GitLab, Jira, Argo CD and calendar data in the demo is
-> **synthetic**: local MCP servers that use the official tool names. Local agents, jobs, focus and the CLI are
-> real. Real servers are not tested yet (see [Sources](#sources)). Ranking uses rules only, no model yet.
+> **Status: work in progress, not released.** The GitLab, Jira, Argo CD, calendar, Grafana and Sentry data in
+> the demo is **synthetic**: local MCP servers that use the official tool names. Local agents, jobs, focus, alerts
+> and the CLI are real. Real servers are not tested yet (see [Sources](#sources)). Ranking and health verdicts use
+> rules only. An optional model can explain a card; it is off by default.
 
 ## Try it in one minute
 
@@ -135,6 +138,100 @@ runs the commit (matched by image tag or sync revision):
   pane to the front. This works with tmux panes, iTerm2 sessions, WezTerm panes, kitty windows (remote control
   on) and VS Code windows. Other terminals only get the app activated.
 
+### After a deploy: is it really healthy?
+
+Argo CD says *Healthy* when the pods run. It does not say whether your change broke something. When a deploy of
+your change is seen (an Argo CD sync, or the pipeline passing when you have no Argo CD), Dev Inbox watches the
+service for 15 minutes and compares it with the hour before:
+
+- **Error rate and latency** from Prometheus, through the Grafana MCP server.
+- **Error lines in Loki:** the same error with different numbers and ids counts as one. A line that was not
+  there before the deploy is a lead.
+- **New Sentry issues** first seen after the deploy.
+- **An HTTP health endpoint**, if you give one.
+
+Then one desktop notification (demo data, **synthetic**):
+
+```
+Check payments-worker-prod: problem 6 min after your deploy                       (urgent)
+PAY-112: Batch settlement writes
+error rate 19% (before 2.0%, 9.3×) · 1 new error line in the logs, top: "ERROR SettlementWriter - Batch 80340
+failed: DuplicateKeyException: …" (8×) · 1 new Sentry issue: PAYW-7 "DuplicateKeyException: …" (43 events)
+→ Start with Sentry PAYW-7 in com.acme.settlement.SettlementWriter.flush (<Sentry link>): it first appeared
+after this deploy. Compare with the change: <MR link>. If it keeps getting worse, consider a rollback (your
+decision: Dev Inbox changes nothing).
+```
+
+or "payments-worker-prod is healthy 15 min after your deploy" with "error rate 1.1% (before 1.0%) · latency 210 ms
+(before 200 ms)". A clear signal (a new Sentry issue, a failing endpoint, two bad looks in a row) ends the watch
+early. **"Healthy" needs the whole picture:** every configured probe read, and a baseline to compare with. A
+probe that failed, an answer Dev Inbox does not understand, or no baseline gives "Could not check: check
+needed", never "all good". The verdict
+joins the deploy card (`HEALTH`) and the timeline. Set it up in the wizard (step 7); `dev-inbox health test`
+runs every probe now, without a deploy, to see that the config works.
+
+```json
+"health": {
+  "servers": { "grafana": { "transport": "stdio", "command": "mcp-grafana", "args": ["--disable-write", "--enabled-tools", "datasource,prometheus,loki"],
+                            "env": { "GRAFANA_URL": "https://grafana.example.com", "GRAFANA_SERVICE_ACCOUNT_TOKEN": "${GRAFANA_SERVICE_ACCOUNT_TOKEN}" } } },
+  "services": [{
+    "name": "payments-api", "match": "payments-api",
+    "prometheus": { "datasourceUid": "prom", "errorRate": "(sum(rate(http_server_requests_seconds_count{application=\"payments-api\",status=~\"5..\"}[5m])) or vector(0)) / sum(rate(http_server_requests_seconds_count{application=\"payments-api\"}[5m]))", "units": { "errorRate": "ratio" } },
+    "loki": { "datasourceUid": "loki", "query": "{app=\"payments-api\"} |~ \"(?i)(error|exception)\"" }
+  }]
+}
+```
+
+The wizard fills in Spring Boot (Micrometer) queries and finds the datasource UIDs for you.
+
+### Reviews
+
+- **Size and CI on review cards:** "Marko P has been waiting 26h for your review · 5 files · CI passed".
+- **Agent-made MRs** (branches `claude/`, `codex/`, `cursor/`, `copilot/`, `devin/`, `jules/`, bot authors, or
+  your own prefixes) get their own reason: "Codex MR to review", or "Claude Code opened this for you: check it,
+  then ask a reviewer".
+- **`v`, the review queue:** reviews you owe, smallest first, then oldest, failing CI last, with a rough time
+  estimate (5 min plus 3 per file). `dev-inbox reviews` prints it.
+- **Waiting on others:** "Waiting 31h for review by marko.p". `n` copies a polite nudge with the link.
+- **Agent and MR on one card:** an agent that finished on `claude/pay-111` and the MR from that branch merge.
+
+### Your day
+
+- **Timeline** (`dev-inbox timeline`, or *Today's timeline* in the palette): agent sessions with what they
+  changed, merges, deploys and their health, reviews you finished, meetings.
+- **Standup** (`dev-inbox standup --copy`): yesterday, today and blockers, from recorded data only. Monday looks
+  back to Friday.
+- **Morning brief and end-of-day summary** as notifications at the times you pick in the wizard, or any time
+  with `dev-inbox brief`.
+
+Dev Inbox records while the inbox, the daemon or `poll` runs. It does not invent a day it did not see.
+
+### Alerts when the inbox is closed
+
+- **`dev-inbox daemon`:** the inbox without a window. It polls, keeps the status line fresh, sends alerts, runs
+  automations, daily briefs and health checks. The wizard can install it as a launchd agent (macOS) or a systemd
+  user service (Linux); `dev-inbox setup service` prints the file instead.
+- **Each alert goes out once,** even with the inbox and the daemon both running. More than three at once become
+  one summary.
+- **Menu bar:** `dev-inbox setup xbar` for xbar or SwiftBar (`status --xbar`).
+- `dev-inbox alert test` sends a test desktop alert. Alerts from demo data are labeled `[SYNTHETIC]`.
+
+### Optional: Claude explains (off by default)
+
+Rules decide everything: buckets, health verdicts, alerts. With the `ai` feature on, a model can add text, and
+the text is always labeled:
+
+- **`w` on a card:** Claude Haiku 5.5 says in two or three sentences why the card is here and what to do next.
+- **Health problems:** Claude Opus 5.5 adds a hypothesis about the cause and the first thing to check, below
+  the rule's own advice, on the HEALTH card and in `dev-inbox health`. The alert does not wait for it, and it
+  never changes the verdict.
+
+```bash
+dev-inbox feature ai on   # needs `ant auth login` or ANTHROPIC_API_KEY; models in config "ai.models"
+```
+
+Only the card's summary lines are sent (reason, title, refs, statuses, health findings), with secrets masked.
+
 ### Focus
 
 `f` starts a 50-minute block that ends 5 minutes before your next meeting. During it, only *needs you now*
@@ -164,7 +261,7 @@ dev-inbox status                    # ▲6 now · 7 today · ◐ 1 agent waiting
 - **Keys:** rebind any key, or unbind it with `null`.
 - **Themes:** `default`, `ocean`, `solarized`, `dracula`, `mono`, or your own colors. `NO_COLOR` is respected.
 - **Automations:** run a command when a card appears, for example `say` when a deploy goes unhealthy.
-- **Desktop notifications** for new *needs you now* cards (`"notifications": false` to turn them off).
+- **Desktop alerts** for new *needs you now* cards (see above).
 
 ```json
 {
@@ -188,7 +285,8 @@ is in `DEV_INBOX_*` environment variables.
 | `j` / `k` | move | `h` | hidden cards and why (`u` restores) |
 | `o`, `Enter` | open link (agent cards: jump) | `d` | show or hide the digest |
 | `g` | jump to the agent's terminal | `f` | focus on / off |
-| `a` | all agents and jobs (`Enter` jumps) | | |
+| `a` | all agents and jobs (`Enter` jumps) | `v` | review queue, smallest first |
+| `n` | copy a nudge for your MR | `w` | why is this here? (feature `ai`) |
 | `x` | done until it changes | `/` | filter by text |
 | `s` / `S` | snooze 2h / until tomorrow 09:00 | `:` | command palette |
 | `e` | snooze until something happens | `y` | copy link or ref |
@@ -207,6 +305,8 @@ is in `DEV_INBOX_*` environment variables.
 | Claude Code | `claude agents --json` (no setup) plus optional hooks, local | Working (session list tested on 2.1.346) |
 | Codex | Hooks (`~/.codex/hooks.json`, trust once with `/hooks`), or the older `notify` | Hooks mapped from the docs, **not tested live** |
 | Outlook, Teams | OAuth is ready; needs a Microsoft MCP server (maybe an M365 Copilot licence) | Not available yet |
+| Grafana (Prometheus, Loki) | `mcp-grafana` 2.7.0, read-only (`--disable-write`), service account token | Tool names checked against the binary, **not tested with a real Grafana** |
+| Sentry | `@sentry/mcp-server` 4.8.0 (`search_issues`, skill `inspect`), auth token or `sentry auth login` | Tool schema checked, **not tested with a real account** |
 | Codex Cloud | `codex cloud` is experimental, no stable task status | Planned |
 | Anything else | `declarative` source: map any MCP tool's JSON with config only | Working |
 
@@ -245,14 +345,18 @@ The calendar source is only config. Any MCP server can become a source the same 
 
 ## Privacy and safety
 
-- **Read-only.** Dev Inbox never writes to GitLab, Jira, Argo CD or your calendar. `x` and snooze change only
-  local state. The calendar OAuth asks for read-only scopes only.
+- **Read-only.** Dev Inbox never writes to GitLab, Jira, Argo CD, Grafana, Sentry or your calendar. `x` and
+  snooze change only local state. The calendar OAuth asks for read-only scopes only. Grafana runs with
+  `--disable-write`, Sentry with the `inspect` skill. A health problem suggests a rollback; it never runs one.
+- **Alerts stay on your machine** (desktop notifications), secrets masked. Alerts from demo data are labeled
+  `[SYNTHETIC]`.
+- **The `ai` feature is off by default.** On, it sends card summaries (masked) to the Anthropic API.
 - **Secrets stay local:** `secrets.env` and `oauth/*.json` have mode 600. The config holds only `${NAME}`
   references. `doctor` warns when the files can be read by other users.
 - **Agent hooks** print nothing, always exit 0, never store your prompt, and clip messages to 140 characters.
   Secrets in agent messages and `run` command lines are masked. The local database is private (mode 600).
 - **Your commands** (actions, automations) are argv arrays without a shell. Card text cannot become a command.
-- **No telemetry.** Network calls go only to the sources you configure.
+- **No telemetry.** Network calls go only to the sources, probes and alert channels you configure.
 - **Demo data is labeled.** The header says `SYNTHETIC SOURCES` whenever any source is synthetic.
 
 ## How it works
@@ -268,7 +372,10 @@ agent hooks ─┘    config)    model)    keys)       └─ DIGEST         "De
 
 - **Dev Inbox is an MCP host.** It uses the vendors' official MCP servers instead of writing its own connectors.
 - **Adapters decide every tool call in code** and run them in parallel. No model pages through a source.
-  One poll of the demo is 16 tool calls across four sources.
+  One poll of the demo is 25 tool calls across four sources (MR size and CI are optional calls: a server
+  without them still gives complete cards).
+- **The daemon runs the same pipeline** without a window. The inbox and `poll` run health checks only while no
+  daemon does; verdicts and alert claims are shared through the local database, so nothing goes out twice.
 - **Local first:** state, sessions and snapshots live in SQLite through Node's built-in `node:sqlite`, so there
   is no native dependency.
 
@@ -286,13 +393,18 @@ Design decisions are in [docs/adr](docs/adr).
 | `wait <agent\|job\|card>` | Block until it happens |
 | `events` | Stream changes as JSON lines (`--text` for people) |
 | `jump [match]` | Bring an agent's terminal to the front |
-| `status` | One line for status bars |
+| `status` | One line for status bars (`--xbar` for the menu bar) |
 | `focus [min\|off]` | Start or stop focus |
 | `poll` | One headless poll (cron, launchd) |
+| `daemon` | The inbox without a window: alerts, briefs, automations, health checks |
+| `alert test` | Send a test desktop alert |
+| `reviews` | Reviews you owe, smallest first |
+| `timeline [yesterday]` / `standup` / `brief` | Your day: what happened, a standup to paste, the daily brief |
+| `health [test]` | Post-deploy checks, or test the probes now |
 | `mcp` | MCP server for your agents |
 | `login` / `logout <source>` | OAuth sign-in |
 | `feature [name] [on\|off]` | Feature flags |
-| `setup <claude\|codex\|mcp\|statusline\|tmux>` | Print a snippet to add (edits nothing) |
+| `setup <claude\|codex\|mcp\|statusline\|tmux\|service\|xbar>` | Print a snippet to add (edits nothing) |
 | `hook <claude\|codex>` | Called by agent hooks |
 
 ## Development
@@ -317,11 +429,15 @@ the synthetic data.
 - ✅ Agent status without hooks (`claude agents --json`), Codex hooks, what an agent changed, agents view
 - ✅ Hardening from an audit: stale cards kept when a source fails, reconnect with backoff, safe concurrent
   hooks, no duplicate notifications across windows
-- Next: test against real GitLab, Jira, Argo CD and Google Calendar
-- Post-deploy health (error counts in logs after a deploy)
-- Model tier 1: summaries and classification (Claude Haiku, optional local model), feedback → rules
-- Standup summary and morning brief
-- Paired eval with published numbers, GIF, `npx` release
+- ✅ Alerts when the inbox is closed: daemon (desktop alerts), launchd/systemd, menu bar
+- ✅ Review loop: size and CI, agent-made MRs, review queue, nudges, agent ↔ MR by branch
+- ✅ Daily flow: timeline, standup, morning brief, end-of-day summary
+- ✅ Post-deploy health: Prometheus, Loki, Sentry, HTTP, compared with before the deploy, with advice
+- ✅ Model tiers behind a flag (off): explain a card (Haiku), a cause for health problems (Opus); paired eval
+  harness ([evals/health-advice](evals/health-advice/REPORT.md), model run not done yet)
+- Next: test against real GitLab, Jira, Argo CD, Google Calendar, Grafana and Sentry
+- Learned suggestions from what you mark done or snooze; plain-language rules
+- GIF, `npx` release
 - Later, as its own project: a terminal app with the inbox and agent status built in
 
 ## License

@@ -16,11 +16,13 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "TZ=Europe/Belgrade DEV_INBOX_FEATURE_DISCOVER=off vitest run",
-    "start": "node dist/cli.js"
+    "start": "node dist/cli.js",
+    "eval:health": "TZ=Europe/Belgrade tsx evals/health-advice/run.ts"
   },
   "license": "Apache-2.0",
   "private": true,
   "dependencies": {
+    "@anthropic-ai/sdk": "1.20.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "ink": "^8.0.0",
     "react": "^19.3.1",

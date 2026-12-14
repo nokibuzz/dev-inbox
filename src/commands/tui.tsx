@@ -1,14 +1,31 @@
 import { render } from 'ink';
 import { spawn } from 'node:child_process';
 import { runAutomations } from '../automations.js';
-import { triageOptionsOf, type AppConfig } from '../config.js';
+import { decideAlerts, sendAlerts } from '../alerts.js';
+import { alertsOf, triageOptionsOf, type AppConfig } from '../config.js';
 import { triage } from '../core/triage.js';
 import { refreshLocal } from '../local/refresh.js';
 import { isLive, sessionItems } from '../local/sessions.js';
-import { desktopNotify } from '../notify.js';
 import { connectSources, pollAll } from '../sources/runner.js';
 import { toSnapshot } from '../store/snapshot.js';
-import { fingerprint } from '../store/state.js';
+import { recordView } from '../core/activity.js';
+import { allCards, healthRunner } from '../health/run.js';
+import { featureOn } from '../features.js';
+import { anthropicLlm, DEFAULT_MODELS, explainCard, type AiConfig } from '../ai/claude.js';
+import type { Card } from '../core/triage.js';
+
+let llmOnce: ReturnType<typeof anthropicLlm> | undefined;
+/** One line for the notice: the model's explanation, labeled, or why there is none. */
+async function explainText(card: Card, now: Date, cfg?: AiConfig): Promise<string> {
+  llmOnce ??= anthropicLlm(cfg).catch((err: unknown) => {
+    llmOnce = undefined; // try again next time (e.g. after `ant auth login`)
+    throw err;
+  });
+  const r = await explainCard(await llmOnce, card, now, cfg);
+  if (!r.value) return 'Claude gave no usable answer (refused or cut off). The rule and reason stand.';
+  return `AI (${cfg?.models?.explain ?? DEFAULT_MODELS.explain}, check it): ${r.value.explanation} Next: ${r.value.next_step}`;
+}
+import { daemonAlive } from './daemon.js';
 import { App } from '../ui/App.js';
 import { copyText, runCustomAction } from '../actions.js';
 import { resolveKeys } from '../ui/keys.js';
@@ -25,6 +42,7 @@ function openUrl(url: string) {
 export async function tuiCommand(config: AppConfig, opts: { once: boolean; now: () => Date; guide?: 'auto' | 'always' | 'never' }): Promise<void> {
   const { now } = opts;
   const triageOptions = triageOptionsOf(config);
+  const alerts = alertsOf(config);
   // Connect in the background: the inbox (and local agents) show at once, even when a source is slow
   // (the first `npx` download of a stdio server, a VPN that is still coming up).
   const connecting = connectSources(config.sources);
@@ -72,10 +90,18 @@ export async function tuiCommand(config: AppConfig, opts: { once: boolean; now: 
   const state = await openState(config);
   state.prune(now());
   local.pruneSessions(now());
+  // Post-deploy health: the inbox runs the checks while no daemon does (the daemon keeps them going
+  // when the inbox is closed). Verdicts are shared through the state store either way.
+  const health = healthRunner(config, state);
   const pollAndRecord = async () => {
     const result = await poll();
     state.recordPoll(now(), result.stats);
-    return result;
+    if (health && !daemonAlive(local, now())) {
+      const step = health.step(allCards(triage(result.items, now(), undefined, triageOptions)), now(), (list) => sendAlerts(list, alerts, local, now()));
+      // A slow server must not hold the inbox: the verdict then shows on the next poll.
+      await Promise.race([step.catch(() => []), new Promise((r) => setTimeout(r, 8000))]);
+    }
+    return health ? { ...result, items: [...result.items, ...health.items()] } : result;
   };
   let lastSaved = '';
   // The guide opens by itself only the first time; /guide or `dev-inbox guide` opens it again.
@@ -119,11 +145,9 @@ export async function tuiCommand(config: AppConfig, opts: { once: boolean; now: 
         app.unmount();
       }}
       onNewCards={(cards) => {
-        if (config.notifications !== false) {
-          for (const { card } of cards.filter((c) => c.bucket === 'now').slice(0, 3))
-            if (local.claimOnce(`notify:${card.id}:${fingerprint(card)}`, now())) desktopNotify(`Dev Inbox: ${card.verdict.reason}`, card.title);
-        }
-        if (config.automations?.length) runAutomations(config.automations, cards);
+        // Same alerts and claims as `dev-inbox daemon`: with both running, each alert goes out once.
+        void sendAlerts(decideAlerts(cards, alerts), alerts, local, now());
+        if (config.automations?.length) runAutomations(config.automations, cards, undefined, (key) => local.claimOnce(key, now()));
       }}
       onView={(view, at, stats) => {
         const snapshot = toSnapshot(view, at, config.synthetic, [...stats.flatMap((s) => s.errors.map((e) => `${s.source}: ${e}`))]);
@@ -132,12 +156,17 @@ export async function tuiCommand(config: AppConfig, opts: { once: boolean; now: 
         if (key !== lastSaved) {
           state.saveSnapshot(snapshot);
           lastSaved = key;
+          recordView(state, view);
         }
       }}
+      record={(a) => state.record(a)}
+      activity={(from, to) => [...state.activity(from, to), ...local.activity(from, to)]}
+      explain={featureOn('ai', config.features) ? (card) => explainText(card, now(), config.ai) : undefined}
     />,
   );
   await app.waitUntilExit();
   clearInterval(discoverTimer);
+  await health?.close();
   state.close();
   local.close();
   await closeAll();

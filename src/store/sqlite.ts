@@ -1,3 +1,4 @@
+import type { Activity } from '../core/activity.js';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -52,6 +53,10 @@ export class SqliteStore implements StateStore {
         state TEXT NOT NULL, waiting_for TEXT, cwd TEXT, detail TEXT, command TEXT,
         exit_code INTEGER, pid INTEGER, started_at TEXT NOT NULL, since TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS activity (
+        key TEXT PRIMARY KEY, at TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
+        detail TEXT, ref TEXT, url TEXT, project TEXT);
+      CREATE INDEX IF NOT EXISTS activity_at ON activity (at);
     `);
     // Added after the first release: old files get the column, new ones already have it.
     for (const col of ['location TEXT', 'changes TEXT']) {
@@ -161,11 +166,57 @@ export class SqliteStore implements StateStore {
     return this.getKv<Snapshot>('snapshot');
   }
 
-  /** Small one-time markers, e.g. "the guide was shown". */
+  /** A small JSON value by key (daemon lock, health watches). `undefined` deletes it. */
+  get<T>(key: string): T | undefined {
+    return this.getKv<T>(key);
+  }
+  put(key: string, value: unknown): void {
+    this.setKv(key, value);
+  }
+
   /**
    * True only for the first caller with this key: two open inboxes (a tmux popup and a window) must not
    * send the same desktop notification twice. Keys older than a day are dropped.
    */
+  /** The activity log (wave 4). `replace` updates a row that is still changing (an agent's day). */
+  record(a: Activity, replace = false): void {
+    // Times are compared as text: store them in UTC ("+01:00" from a calendar would shift the day edges).
+    const at = Number.isNaN(Date.parse(a.at)) ? a.at : new Date(a.at).toISOString();
+    this.db
+      .prepare(`INSERT OR ${replace ? 'REPLACE' : 'IGNORE'} INTO activity (key, at, kind, title, detail, ref, url, project) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(a.key, at, a.kind, a.title, a.detail ?? null, a.ref ?? null, a.url ?? null, a.project ?? null);
+    if (Math.random() < 0.02) this.db.prepare('DELETE FROM activity WHERE at < ?').run(new Date(Date.now() - 30 * 86_400_000).toISOString());
+  }
+  activity(from: Date, to = new Date('9999-12-31T00:00:00Z')): Activity[] {
+    // ISO strings compare as text in SQLite: the end must stay a 4-digit year (new Date(8.64e15) gives "+275760-…").
+    return this.db
+      .prepare('SELECT key, at, kind, title, detail, ref, url, project FROM activity WHERE at >= ? AND at < ? ORDER BY at')
+      .all(from.toISOString(), to.toISOString())
+      .map((r) => ({
+        key: String(r.key),
+        at: String(r.at),
+        kind: String(r.kind) as Activity['kind'],
+        title: String(r.title),
+        ...(r.detail != null ? { detail: String(r.detail) } : {}),
+        ...(r.ref != null ? { ref: String(r.ref) } : {}),
+        ...(r.url != null ? { url: String(r.url) } : {}),
+        ...(r.project != null ? { project: String(r.project) } : {}),
+      }));
+  }
+
+  /** Runs fn under SQLite's write lock: read-then-write steps (the daemon lock) are atomic across processes. */
+  transaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const out = fn();
+      this.db.exec('COMMIT');
+      return out;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   claimOnce(key: string, now: Date): boolean {
     const k = `once:${key}`;
     const r = this.db.prepare('INSERT OR IGNORE INTO kv (key, value) VALUES (?, ?)').run(k, JSON.stringify(now.toISOString()));
@@ -173,6 +224,7 @@ export class SqliteStore implements StateStore {
     return Number(r.changes) === 1;
   }
 
+  /** Small one-time markers, e.g. "the guide was shown". */
   flag(name: string): boolean {
     return this.getKv<boolean>(`flag:${name}`) === true;
   }

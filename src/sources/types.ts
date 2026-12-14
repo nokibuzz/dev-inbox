@@ -1,10 +1,18 @@
 import type { InboxItem } from '../core/item.js';
 import type { ServerConfig } from '../mcp/connect.js';
 
+export interface CallOptions {
+  /**
+   * Extra detail the source works without (MR size, CI status). A failure is a warning only: it does not
+   * mark the poll failed, so the cards stay fresh when a server lacks the tool.
+   */
+  optional?: boolean;
+}
+
 /** What an adapter may do during one poll. It never sees the MCP client directly. */
 export interface PollContext {
   /** Calls a read tool and parses its JSON text result. Errors are recorded, not thrown: returns undefined. */
-  call<T>(tool: string, args?: Record<string, unknown>): Promise<T | undefined>;
+  call<T>(tool: string, args?: Record<string, unknown>, opts?: CallOptions): Promise<T | undefined>;
   /** Records a problem that is not a tool error, e.g. an unmappable result. */
   warn(message: string): void;
   now: Date;

@@ -1,9 +1,13 @@
+import type { ServerConfig } from './mcp/connect.js';
+import type { HealthConfig } from './health/monitor.js';
+import type { AiConfig } from './ai/claude.js';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CustomAction } from './actions.js';
+import type { AlertsConfig } from './alerts.js';
 import type { Automation } from './automations.js';
 import type { ThemeConfig } from './ui/theme.js';
 import { featureEnv, featureOn, type FeatureFlags } from './features.js';
@@ -24,6 +28,12 @@ export interface AppConfig {
   statePath?: string;
   /** Desktop notification when a card enters "needs you now". Default true. */
   notifications?: boolean;
+  /** Desktop alerts: on or off, which buckets alert, daily briefs. See src/alerts.ts. */
+  alerts?: AlertsConfig;
+  /** Post-deploy health checks: watch Grafana and Sentry after my deploys. See src/health/monitor.ts. */
+  health?: HealthConfig;
+  /** Models for the "ai" feature (off by default). See src/ai/claude.ts. */
+  ai?: AiConfig;
   /** Your commands to run when a card appears; see src/automations.ts. Opt-in. */
   automations?: Automation[];
   /** Length of a focus block in minutes. Default 50. */
@@ -66,7 +76,7 @@ export const GOOGLE_CALENDAR_CALLS: DeclarativeCall[] = [
   },
 ];
 
-function syntheticServer(kind: 'gitlab' | 'jira' | 'calendar' | 'argocd') {
+function syntheticServer(kind: 'gitlab' | 'jira' | 'calendar' | 'argocd' | 'grafana' | 'sentry') {
   // Works from src/ (tsx: .ts + tsx loader in execArgv) and from dist/ (.js).
   const ext = import.meta.url.endsWith('.ts') ? '.ts' : '.js';
   const serverPath = fileURLToPath(new URL(`./synthetic/server${ext}`, import.meta.url));
@@ -86,6 +96,28 @@ export function defaultConfig(): AppConfig {
       { id: 'calendar', type: 'declarative', server: syntheticServer('calendar'), options: { calls: GOOGLE_CALENDAR_CALLS } },
       { id: 'argocd', type: 'argocd', server: syntheticServer('argocd'), options: { uiUrl: 'https://argocd.example.com' } },
     ],
+    health: SYNTHETIC_HEALTH(),
+  };
+}
+
+/** Post-deploy health for the demo: SYNTHETIC Grafana and Sentry servers, one Spring Boot style service. */
+export function SYNTHETIC_HEALTH(): HealthConfig {
+  return {
+    servers: { grafana: syntheticServer('grafana'), sentry: syntheticServer('sentry') },
+    services: [
+      {
+        name: 'payments-worker',
+        match: 'payments-worker',
+        prometheus: {
+          datasourceUid: 'prom-main',
+          errorRate: '(sum(rate(http_server_requests_seconds_count{application="payments-worker",status=~"5.."}[5m])) or vector(0)) / sum(rate(http_server_requests_seconds_count{application="payments-worker"}[5m]))',
+          latency: 'histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{application="payments-worker"}[5m])))',
+          units: { errorRate: 'ratio', latency: 'seconds' },
+        },
+        loki: { datasourceUid: 'loki-main', query: '{app="payments-worker"} |~ "(?i)error|exception"' },
+        sentry: { organizationSlug: 'acme', projectSlug: 'payments-worker' },
+      },
+    ],
   };
 }
 
@@ -100,6 +132,30 @@ export async function loadConfig(path?: string, opts: { demo?: boolean } = {}): 
   const file = path ?? (existsSync(configPath()) ? configPath() : undefined);
   if (!file) return base;
   return fromFile(file, base);
+}
+
+/** Alert settings; the older `notifications: false` still turns desktop alerts off. */
+export function alertsOf(config: AppConfig): AlertsConfig {
+  const alerts = config.alerts ?? {};
+  return { ...alerts, desktop: config.notifications === false ? false : (alerts.desktop ?? true), synthetic: config.synthetic || undefined };
+}
+
+/**
+ * Health settings with secrets filled in. A server whose secret is missing is dropped: its probes report
+ * "no server" and the check ends as "check needed", never as a made-up "all good".
+ */
+export function healthOf(config: AppConfig): HealthConfig | undefined {
+  const h = config.health;
+  if (!h?.services?.length) return undefined;
+  const servers: Record<string, ServerConfig> = {};
+  for (const [name, server] of Object.entries(h.servers ?? {})) {
+    try {
+      servers[name] = expandEnv(server) as ServerConfig;
+    } catch {
+      // Missing secret: leave this server out.
+    }
+  }
+  return { ...h, servers };
 }
 
 /** Rule settings for triage, from the config. Deploy tracking needs an Argo CD source. */
@@ -120,7 +176,8 @@ async function fromFile(file: string, base: AppConfig): Promise<AppConfig> {
   const parsed = JSON.parse(await readFile(file, 'utf8')) as Partial<AppConfig>;
   // A config without "sources" keeps the synthetic ones and only changes settings (e.g. feature flags).
   if (parsed.pollSeconds !== undefined) parsed.pollSeconds = safePollSeconds(parsed.pollSeconds);
-  if (!parsed.sources) return { ...base, ...parsed, synthetic: true, sources: base.sources, path: file };
+  // Settings only: demo sources with demo health servers (real probes must not judge synthetic deploys).
+  if (!parsed.sources) return { ...base, ...parsed, synthetic: true, sources: base.sources, health: base.health, path: file };
   const disabled: { id: string; reason: string }[] = [];
   const sources: SourceConfig[] = [];
   for (const s of parsed.sources ?? []) {
@@ -136,7 +193,8 @@ async function fromFile(file: string, base: AppConfig): Promise<AppConfig> {
     else if (oauth && !hasTokens(s.id)) disabled.push({ id: s.id, reason: `not signed in: run dev-inbox login ${s.id}` });
     else sources.push(expandEnv(s) as SourceConfig);
   }
-  return { ...base, synthetic: false, ...parsed, sources, disabled, path: file };
+  // Real sources: nothing synthetic carries over (the demo health servers would answer for real deploys).
+  return { ...base, synthetic: false, health: undefined, ...parsed, sources, disabled, path: file };
 }
 
 export const configPath = () => join(devInboxHome(), 'config.json');

@@ -1,8 +1,9 @@
+import { spawnSync } from 'node:child_process';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { configPath, devInboxHome, loadConfig, type AppConfig } from '../config.js';
+import { alertsOf, healthOf, configPath, devInboxHome, loadConfig, type AppConfig } from '../config.js';
 import { featureOn, featureSource } from '../features.js';
 import { readRoster } from '../local/discover.js';
 import {
@@ -191,8 +192,41 @@ export async function runDoctor(opts: { config?: string; offline?: boolean; time
   for (const d of disabled.filter((x) => !seen.has(x.id))) sourceChecks.push(Promise.resolve({ name: d.id, state: 'fix', detail: d.reason }));
   checks.push(...(await Promise.all(sourceChecks)));
   checks.push(await discoveryCheck(config));
+  checks.push(await alertsCheck(config));
+  checks.push(healthCheck(config));
   checks.push(...localChecks());
   return checks;
+}
+
+async function alertsCheck(config: AppConfig): Promise<Check> {
+  const cfg = alertsOf(config);
+  const where = cfg.desktop !== false ? 'desktop' : 'none';
+  let daemon: { pid: number; at: string } | undefined;
+  try {
+    const { openLocal } = await import('./common.js');
+    const local = await openLocal();
+    daemon = local.get<{ pid: number; at: string }>('daemon');
+    local.close();
+  } catch {
+    // No local file yet.
+  }
+  const running = daemon && Date.now() - new Date(daemon.at).getTime() < 3 * 60_000;
+  if (running) return { name: 'alerts', state: 'ok', detail: `${where} · daemon running (pid ${daemon!.pid}), alerts also when the inbox is closed` };
+  return { name: 'alerts', state: where === 'none' ? 'off' : 'ok', detail: `${where} · only while the inbox is open (background: dev-inbox wizard, step Alerts)` };
+}
+
+/** Post-deploy health: configured services, and whether each probe server can start here. */
+export function healthCheck(config: AppConfig, has: (bin: string) => boolean = (b) => spawnSync('which', [b], { stdio: 'ignore' }).status === 0): Check {
+  if (!config.health?.services?.length) return { name: 'health checks', state: 'off', detail: 'no post-deploy checks (dev-inbox wizard, step Health checks)' };
+  const cfg = healthOf(config)!;
+  const missingSecret = Object.keys(config.health.servers ?? {}).filter((n) => !cfg.servers?.[n]);
+  const missingBin = Object.entries(cfg.servers ?? {})
+    .filter(([, s]) => s.transport === 'stdio' && !has(s.command))
+    .map(([n, s]) => `${n} needs ${(s as { command: string }).command}`);
+  const services = cfg.services.map((s) => s.name).join(', ');
+  if (missingSecret.length || missingBin.length)
+    return { name: 'health checks', state: 'fix', detail: [...missingSecret.map((n) => `${n}: secret missing in secrets.env`), ...missingBin].join(' · ') };
+  return { name: 'health checks', state: 'ok', detail: `${services} · ${config.synthetic ? 'SYNTHETIC servers' : Object.keys(cfg.servers ?? {}).join(', ') || 'HTTP only'} · test: dev-inbox health test` };
 }
 
 async function discoveryCheck(config: AppConfig): Promise<Check> {

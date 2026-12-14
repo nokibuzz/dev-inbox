@@ -1,8 +1,11 @@
 import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { devInboxHome } from '../config.js';
 import { CLAUDE_HOOK_EVENTS, CODEX_HOOK_EVENTS } from '../local/install.js';
+import { launchdPath, launchdPlist, startCommands, systemdPath, systemdUnit } from '../local/service.js';
 
 /**
- * `dev-inbox setup <claude|codex|mcp|statusline|tmux>` prints the snippet to add. It never edits your files:
+ * `dev-inbox setup <claude|codex|mcp|statusline|tmux|service|xbar>` prints the snippet to add. It never edits your files:
  * hooks run on every agent action, so you should see and place them yourself.
  */
 export function selfCommand(): string {
@@ -45,8 +48,25 @@ export function setupText(target: string | undefined, self = selfCommand()): str
         '# prefix + I: the inbox in a popup',
         `bind-key I display-popup -E -w 90% -h 85% '${self}'`,
       ].join('\n');
+    case 'service': {
+      const argv = splitCmd(self);
+      const env = process.env.DEV_INBOX_HOME ? { DEV_INBOX_HOME: process.env.DEV_INBOX_HOME } : undefined;
+      const start = startCommands().map((c) => c.join(' '));
+      if (process.platform === 'darwin')
+        return [`# Save as ${launchdPath()}, then run:`, ...start.map((c) => `#   ${c}`), '# (or let `dev-inbox wizard` do it)', launchdPlist(argv, { logPath: join(devInboxHome(), 'daemon.log'), env })].join('\n');
+      if (process.platform === 'linux') return [`# Save as ${systemdPath()}, then run:`, ...start.map((c) => `#   ${c}`), systemdUnit(argv, { env })].join('\n');
+      return `# Run this at login with your system's scheduler:\n${self} daemon --quiet`;
+    }
+    case 'xbar':
+    case 'swiftbar':
+      return [
+        '# Menu-bar line on macOS with SwiftBar (free) or xbar. Save as an executable script in its plugin folder,',
+        '# for example ~/swiftbar/dev-inbox.10s.sh (refresh every 10 s):',
+        '#!/bin/sh',
+        `exec ${self} status --xbar`,
+      ].join('\n');
     default:
-      return 'usage: dev-inbox setup <claude|codex|mcp|statusline|tmux>';
+      return 'usage: dev-inbox setup <claude|codex|mcp|statusline|tmux|service|xbar>';
   }
 }
 

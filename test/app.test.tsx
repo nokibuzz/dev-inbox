@@ -10,7 +10,7 @@ const tick = (ms = 80) => new Promise((r) => setTimeout(r, ms));
 describe('App', () => {
   it('shows sections, reasons, meetings and the synthetic label', async () => {
     const sources: ConnectedSource[] = await syntheticSources();
-    const { lastFrame, stdin, unmount } = render(<App synthetic pollSeconds={3600} now={() => NOW} poll={() => pollAll(sources, NOW)} />);
+    const { lastFrame, stdin, unmount } = render(<App synthetic pollSeconds={3600} now={() => NOW} poll={() => pollAll(sources, NOW)} rows={40} />);
     await tick();
     const frame = lastFrame() ?? '';
     expect(frame).toContain('SYNTHETIC SOURCES');
@@ -95,7 +95,7 @@ describe('App', () => {
     await tick(30);
     expect(focus?.until).toBe('2026-12-09T09:50:00.000Z'); // 10:50 local: the 11:00 review is 60 min away, so no cap
     expect(lastFrame()).toContain('FOCUS until 10:50');
-    expect(lastFrame()).toContain('TODAY (7) · held while you focus');
+    expect(lastFrame()).toContain('TODAY (9) · held while you focus');
     expect(lastFrame()).not.toContain('Your MR has merge conflicts');
     stdin.write('f');
     await tick(30);

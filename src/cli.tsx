@@ -14,16 +14,23 @@ usage:
   dev-inbox demo                                            1-minute preview with fake agents and jobs
   dev-inbox login <source> | logout <source>                OAuth sign-in (e.g. Google Calendar), opens a browser
   dev-inbox feature [name] [on|off]                         list or switch feature flags (oauth)
-  dev-inbox status [--json] [--config file]                 one line for tmux, starship or Claude Code
+  dev-inbox status [--json|--xbar] [--config file]          one line for tmux, starship, Claude Code, or the menu bar
   dev-inbox run [--title name] -- <command> [args]          run a command and report it to the inbox
   dev-inbox wait <agent|job|card> [match] [--timeout 30m]   block until it happens; for scripts: wait agent api && say done
   dev-inbox events [--text] [--local] [--initial]           stream changes as JSON lines (or text)
   dev-inbox jump [match] [--dry-run]                        bring the waiting agent's terminal to the front
   dev-inbox poll [--config file]                            one headless poll that saves a snapshot (cron)
+  dev-inbox daemon [--quiet]                                the inbox without a window: alerts, briefs, automations, health
+  dev-inbox reviews [--json]                                reviews you owe, smallest first, with a time estimate
+  dev-inbox timeline [today|yesterday] [--json]             what happened: agents, merges, deploys, reviews
+  dev-inbox standup [--copy]                                yesterday, today, blockers: ready to paste
+  dev-inbox brief [morning|evening]                         the daily brief the daemon sends
+  dev-inbox health [test [service]] [--json]                post-deploy checks: verdicts, or test the probes now
+  dev-inbox alert test                                      send a test desktop alert
   dev-inbox mcp [--config file]                             MCP server: agents ask what needs you
   dev-inbox focus [minutes|off]                             start or stop a focus block
   dev-inbox hook <claude|codex> [json]                      called by agent hooks; prints nothing
-  dev-inbox setup <claude|codex|mcp|statusline|tmux>        print the snippet to add (edits nothing)
+  dev-inbox setup <claude|codex|mcp|statusline|tmux|service|xbar>  print the snippet to add (edits nothing)
 
 Config: --config file, else ~/.dev-inbox/config.json (from init). Without one, or with --demo,
 all sources are SYNTHETIC (demo data). Local agents and jobs are always real.
@@ -81,6 +88,49 @@ switch (command) {
     }
     local.close();
     break;
+  }
+  case 'daemon': {
+    const { loadConfig } = await import('./config.js');
+    const { daemonCommand } = await import('./commands/daemon.js');
+    const config = await loadConfig(option(rest, '--config'), { demo: rest.includes('--demo') });
+    const { daemonHandlers } = await import('./commands/daemonHandlers.js');
+    process.exit(await daemonCommand(config, rest, clock, daemonHandlers(config)));
+  }
+  case 'timeline':
+  case 'standup':
+  case 'brief':
+  case 'reviews': {
+    const { loadConfig } = await import('./config.js');
+    const { dailyCommand } = await import('./commands/daily.js');
+    const config = await loadConfig(option(rest, '--config'), { demo: rest.includes('--demo') });
+    process.exit(await dailyCommand(command, rest.filter((a, i) => a !== '--config' && rest[i - 1] !== '--config'), config, clock()));
+  }
+  case 'health': {
+    const { loadConfig } = await import('./config.js');
+    const { healthCommand } = await import('./commands/health.js');
+    const config = await loadConfig(option(rest, '--config'), { demo: rest.includes('--demo') });
+    process.exit(await healthCommand(config, rest.filter((a, i) => a !== '--config' && rest[i - 1] !== '--config' && a !== '--demo'), clock()));
+  }
+  case 'alert':
+  case 'alerts': {
+    const { loadConfig, alertsOf } = await import('./config.js');
+    const { sendAlerts } = await import('./alerts.js');
+    const { openLocal } = await import('./commands/common.js');
+    if (rest[0] !== 'test') {
+      console.error('usage: dev-inbox alert test');
+      process.exit(2);
+    }
+    const cfg = alertsOf(await loadConfig(option(rest, '--config')));
+    const local = await openLocal();
+    const r = await sendAlerts(
+      [{ title: 'Test alert from Dev Inbox', body: 'If you see this, alerts work.', priority: 'high', tags: ['test'], key: `test:${Date.now()}` }],
+      { ...cfg, synthetic: false }, // a test says it is a test: no demo label
+      local,
+      clock(),
+    );
+    local.close();
+    console.log(`desktop: ${cfg.desktop !== false ? 'sent' : 'off (dev-inbox wizard, step Alerts)'}`);
+    process.exit(r.errors.length ? 1 : 0);
   }
   case 'poll': {
     const { loadConfig } = await import('./config.js');

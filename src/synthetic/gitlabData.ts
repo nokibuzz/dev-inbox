@@ -46,6 +46,7 @@ export interface GlMergeRequest {
   merged_at: string | null;
   created_at: string;
   updated_at: string;
+  draft?: boolean;
 }
 export interface GlPipeline {
   id: number;
@@ -132,6 +133,11 @@ export function generateGitlab({ seed, now }: SyntheticOptions): SyntheticGitlab
   const someoneElse = mr(15, 'acme/payments-api', 'Bump Spring Boot to latest patch', 'jelena.s', ['nikola.v'], 'not_approved', 8 * 60);
   const approval = mr(16, 'acme/web-app', 'WEB-215: Expose p99 latency in Grafana dashboard', 'ana.k', ['jelena.s'], 'not_approved', 30 * 60);
   mr(17, 'platform/auth-service', 'AUTH-36: Script to rotate signing keys', SYNTHETIC_ME, [], 'not_approved', 28 * 60);
+  // Agent-made work (wave 3): a teammate's Codex MR for me to review, and my own Claude Code MR.
+  const agentReview = mr(22, 'acme/web-app', 'WEB-220: Show a retry banner when checkout times out', 'ana.k', [SYNTHETIC_ME], 'not_approved', 45);
+  agentReview.source_branch = 'codex/web-220-retry-banner';
+  const myAgentMr = mr(23, 'acme/payments-api', 'PAY-111: Handle a null currency in the settlement report', SYNTHETIC_ME, ['marko.p'], 'not_approved', 30 * 60);
+  myAgentMr.source_branch = 'claude/pay-111-null-currency';
 
   // Deploy follow-through: my merged MRs. Argo CD data (argocdData.ts) uses the same SHAs.
   const merged = (iid: number, p: ProjectPath, title: string, minutesAgo: number, squash = false) => {
@@ -213,6 +219,10 @@ export function generateGitlab({ seed, now }: SyntheticOptions): SyntheticGitlab
   pipeline(myReady, 'success', SYNTHETIC_ME, 95);
   pipeline({ project_id: project('acme/payments-api').id, source_branch: 'main' }, 'failed', 'nikola.v', 3 * 60);
   for (let i = 0; i < 4; i++) pipeline(pick(rand, mergeRequests), pick(rand, ['success', 'running'] as const), pick(rand, PEOPLE), Math.floor(rand() * 600));
+  // Post-deploy health (wave 5): deployed 6 minutes ago, Argo CD says Healthy, the metrics disagree.
+  // Added last so the seeded random picks above stay the same.
+  const batched = merged(24, 'acme/payments-api', 'PAY-112: Batch settlement writes', 20);
+  pipeline(batched, 'success', SYNTHETIC_ME, 9, true);
 
   return { me, projects, todos, mergeRequests, pipelines };
 }

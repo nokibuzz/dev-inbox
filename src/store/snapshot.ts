@@ -1,4 +1,6 @@
+import { reviewMinutes } from '../core/review.js';
 import type { Bucket } from '../core/rules.js';
+import type { Card } from '../core/triage.js';
 import type { Visible } from './state.js';
 
 /**
@@ -16,6 +18,8 @@ export interface SnapshotCard {
   url?: string;
   /** Other items in the card: "ISSUE jira PAY-102 (In Progress)". */
   linked: string[];
+  /** For review decisions: size, CI, which agent made it, and a rough review time. */
+  mr?: { files?: number; ci?: string; agent?: string; minutes: number };
 }
 
 export interface Snapshot {
@@ -25,6 +29,12 @@ export interface Snapshot {
   cards: SnapshotCard[];
   meetings: Array<{ start: string; end: string; title: string; related: string[] }>;
   errors: string[];
+}
+
+function mrOf(c: Card): { mr?: SnapshotCard['mr'] } {
+  const item = c.items.map(({ item }) => item).find((i) => i.mr);
+  if (!item?.mr) return {};
+  return { mr: { files: item.mr.files, ci: item.mr.ci, agent: item.mr.agent, minutes: reviewMinutes(item) } };
 }
 
 export function toSnapshot(view: Visible, at: Date, synthetic: boolean, errors: string[] = []): Snapshot {
@@ -39,6 +49,7 @@ export function toSnapshot(view: Visible, at: Date, synthetic: boolean, errors: 
       ref: c.lead.ref,
       url: c.lead.url,
       linked: c.items.slice(1).map(({ item }) => `${item.kind} ${item.source} ${item.ref ?? ''}${item.status ? ` (${item.status})` : ''}`.trim()),
+      ...mrOf(c),
     })),
   );
   return {

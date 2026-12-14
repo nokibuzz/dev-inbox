@@ -5,6 +5,9 @@ import { focusActive, suggestFocus, type FocusWindow } from '../core/focus.js';
 import type { SourceStats } from '../core/item.js';
 import type { Bucket, Rule } from '../core/rules.js';
 import { triage, type Card, type TriageOptions } from '../core/triage.js';
+import { doneActivity, previousWorkday, standupText, startOfDay, timelineRows, type Activity } from '../core/activity.js';
+import { nudgeText, reviewQueue } from '../core/review.js';
+import { toSnapshot } from '../store/snapshot.js';
 import { formatChanges } from '../local/changes.js';
 import { isLive, sessionItems, where, type SessionRow } from '../local/sessions.js';
 import type { PollResult } from '../sources/runner.js';
@@ -52,6 +55,14 @@ export interface AppProps {
   copy?: (text: string) => boolean;
   /** Brings the terminal of an agent or job to the front. Returns what happened, for the notice line. */
   jumpTo?: (session: SessionInfo) => string;
+  /** Terminal height override (tests, embedding). Default: the terminal's rows. */
+  rows?: number;
+  /** Writes to the activity log (wave 4): "done" on a card is recorded. */
+  record?: (a: Activity) => void;
+  /** Reads the activity log, for the timeline and the standup. */
+  activity?: (from: Date, to?: Date) => Activity[];
+  /** Tier 1 explanation of a card (feature "ai"). Undefined when the feature is off. */
+  explain?: (card: Card) => Promise<string>;
   /** Open the guide at start (first run). */
   showGuide?: boolean;
   /** The guide was finished or skipped. */
@@ -88,6 +99,8 @@ const toolName = (t: string) => ({ 'claude-code': 'Claude Code', codex: 'Codex',
 
 type Row = { type: 'header'; section: Bucket | 'hidden' | 'focus'; count: number; note?: string } | { type: 'card'; card: Card };
 
+const healthOf = (card: Card) => card.items.find(({ item }) => item.health)?.item.health;
+
 export function App({
   synthetic,
   pollSeconds,
@@ -113,6 +126,10 @@ export function App({
   showGuide = false,
   onGuideDone,
   onCommand,
+  rows: terminalRows,
+  record,
+  activity,
+  explain,
 }: AppProps) {
   const { exit } = useApp();
   const { stdout } = useStdout();
@@ -306,6 +323,37 @@ export function App({
     );
   };
 
+  /** What happened today, oldest first. Enter opens the link. */
+  const timelineMenu = () => {
+    const rows = timelineRows(activity?.(startOfDay(at)) ?? [], at);
+    if (!rows.length) return setNotice('Nothing recorded today yet. Dev Inbox records while the inbox or the daemon runs.');
+    openMenu(
+      `Today (${rows.length})`,
+      rows.map((r) => ({
+        label: `${clock(r.at)} ${r.title}`,
+        hint: r.detail ?? '',
+        run: () => (r.url && openUrl ? openUrl(r.url) : setNotice(r.ref ?? r.title)),
+      })),
+    );
+  };
+
+  /** Reviews you owe, cheapest first. Enter opens the MR. */
+  const reviewMenu = () => {
+    const queue = reviewQueue((['now', 'today', 'digest'] as const).flatMap((b) => view.buckets[b]));
+    if (!queue.length) return setNotice('No reviews waiting for you.');
+    const total = queue.reduce((n, e) => n + e.minutes, 0);
+    openMenu(
+      `Review queue (${queue.length} · about ${total < 90 ? `${total} min` : `${Math.round(total / 60)}h`})`,
+      queue.map((e) => ({
+        label: `~${e.minutes}m · ${e.card.title}`,
+        hint: [e.item.mr?.agent ? `by ${e.item.mr.agent}` : e.item.waiting?.who, e.item.mr?.files !== undefined ? `${e.item.mr.files} files` : 'size unknown', e.item.mr?.ci ? `CI ${e.item.mr.ci}` : '', age(e.item.waiting?.since ?? e.item.createdAt, at)]
+          .filter(Boolean)
+          .join(' · '),
+        run: () => (e.item.url && openUrl ? openUrl(e.item.url) : setNotice(e.item.ref ?? e.card.title)),
+      })),
+    );
+  };
+
   const paletteMenu = () => {
     const builtIn = (Object.keys(ACTIONS) as ActionId[])
       .filter((a) => !['palette', 'move-up', 'move-down'].includes(a))
@@ -335,6 +383,16 @@ export function App({
         return paletteMenu();
       case 'agents':
         return agentsMenu();
+      case 'review-queue':
+        return reviewMenu();
+      case 'timeline':
+        return timelineMenu();
+      case 'standup': {
+        if (!activity) return setNotice('The standup needs the activity log (run the full app, not a preview)');
+        const text = standupText({ yesterday: activity(previousWorkday(at).from, previousWorkday(at).to), snapshot: toSnapshot(view, at, synthetic), now: at });
+        setNotice(copy?.(text) ? `Copied the standup (${text.split('\n').filter((l) => l.startsWith('- ')).length} lines)` : text);
+        return;
+      }
       case 'guide':
         return setGuideStep(0);
       case 'wizard':
@@ -371,6 +429,22 @@ export function App({
       case 'jump':
         if (!jump(current)) setNotice('Jump works on agent and job cards');
         return;
+      case 'explain': {
+        if (!explain) return setNotice('Explanations are off. Turn them on: dev-inbox feature ai on (sends card summaries to the Anthropic API)');
+        const card = current;
+        setNotice(`Asking Claude about: ${card.title}…`);
+        void explain(card).then(
+          (text) => setNotice(text),
+          (err: unknown) => setNotice(`Could not explain: ${err instanceof Error ? err.message.slice(0, 120) : String(err)}`),
+        );
+        return;
+      }
+      case 'nudge': {
+        const text = nudgeText(current);
+        if (!text) return setNotice('Nudge works on your own MR cards');
+        setNotice(copy?.(text) ? `Copied: ${text}` : text);
+        return;
+      }
       case 'copy': {
         const text = current.lead.url ?? current.lead.ref ?? current.title;
         setNotice(copy?.(text) ? `Copied: ${text}` : 'Could not copy');
@@ -387,7 +461,10 @@ export function App({
     if (showHidden) return;
     switch (action as ActionId) {
       case 'done':
-        return act(`Done until it changes: ${current.title}`, () => store.set(stateFor(current, 'done', at)));
+        return act(`Done until it changes: ${current.title}`, () => {
+          store.set(stateFor(current, 'done', at));
+          record?.(doneActivity(current, at));
+        });
       case 'snooze':
         return act(`Snoozed 2h: ${current.title}`, () => store.set(stateFor(current, 'snoozed', at, snoozeUntil('hours', at))));
       case 'snooze-tomorrow':
@@ -456,7 +533,7 @@ export function App({
   const width = Math.max(60, (stdout as NodeJS.WriteStream).columns ?? 100);
   const meetings = view.meetings.filter((m) => new Date(m.item.meeting!.end) > at);
   const agentLines = Math.min(liveSessions.length, 4);
-  const height = Math.max(6, ((stdout as NodeJS.WriteStream).rows ?? 30) - 10 - meetings.length - agentLines);
+  const height = Math.max(6, (terminalRows ?? (stdout as NodeJS.WriteStream).rows ?? 30) - 10 - meetings.length - agentLines);
   const selRow = rows.findIndex((r) => r.type === 'card' && r.card === current);
   const start = Math.min(Math.max(0, selRow - Math.floor(height / 2)), Math.max(0, rows.length - height));
   const errors = result.stats.flatMap((s: SourceStats) => s.errors.map((e) => `${s.source}: ${e}`));
@@ -608,6 +685,14 @@ export function App({
               {current.lead.ref ?? current.lead.id} · {age(current.lead.waiting?.since ?? current.lead.createdAt, at)} · rule {current.verdict.ruleId} ·{' '}
               {current.lead.url ?? current.lead.session?.detail ?? 'no link'}
             </Text>
+            {healthOf(current) && (
+              <Text color={healthOf(current)!.state === 'problem' ? theme.error : healthOf(current)!.state === 'ok' ? theme.ok : undefined} wrap="wrap">
+                health: {healthOf(current)!.summary}
+                {healthOf(current)!.recommendation ? `\n→ ${healthOf(current)!.recommendation}` : ''}
+                {healthOf(current)!.ai ? `\nAI hypothesis (${healthOf(current)!.ai!.model}, check it): ${healthOf(current)!.ai!.hypothesis} First check: ${healthOf(current)!.ai!.firstCheck}` : ''}
+                {healthOf(current)!.errors.length ? `\n(not read: ${healthOf(current)!.errors.join('; ')})` : ''}
+              </Text>
+            )}
             {current.items.length > 1 && (
               <Text dimColor wrap="truncate-end">
                 linked: {current.items.slice(1).map(({ item }) => `${KIND_LABEL[item.kind]} ${item.source} ${item.ref ?? ''}${item.status ? ` (${item.status})` : ''}`).join(' · ')}
@@ -630,7 +715,7 @@ export function App({
         )}
         {notice && !typing && <Text color={theme.ok} wrap="truncate-end">{notice}</Text>}
         <Text dimColor>
-          {showHidden ? 'j/k move · u restore · h back · q quit' : 'j/k move · o open · g jump · a agents · x done · s/S/e snooze · f focus · / filter · : commands · ? help'}
+          {showHidden ? 'j/k move · u restore · h back · q quit' : 'o open · g jump · a agents · v reviews · x done · s snooze · f focus · / filter · : more · ? help'}
         </Text>
       </Box>
     </Box>

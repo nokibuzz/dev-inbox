@@ -31,6 +31,14 @@ export interface Rule {
   reason: (item: InboxItem, ctx: RuleContext) => string;
 }
 
+/** " · 7 files · CI passed" for review decisions, when the source gave the detail. */
+function mrSize(i: InboxItem): string {
+  if (!i.mr) return '';
+  const parts = [i.mr.files !== undefined ? `${i.mr.files} file${i.mr.files === 1 ? '' : 's'}` : '', i.mr.ci ? `CI ${CI_WORD[i.mr.ci] ?? i.mr.ci}` : ''].filter(Boolean);
+  return parts.length ? ` · ${parts.join(' · ')}` : '';
+}
+const CI_WORD: Record<string, string> = { success: 'passed', failed: 'failed', running: 'running', pending: 'pending', canceled: 'canceled' };
+
 const hoursSince = (iso: string, now: Date) => (now.getTime() - new Date(iso).getTime()) / 3_600_000;
 const minutesUntil = (iso: string, now: Date) => (new Date(iso).getTime() - now.getTime()) / 60_000;
 
@@ -95,6 +103,12 @@ export const DEFAULT_RULES: Rule[] = [
     reason: (i) => `Pipeline on ${i.deploy!.branch} failed after you merged ${shortRef(i)}`,
   },
   {
+    id: 'health-problem',
+    bucket: 'now',
+    when: (i) => i.kind === 'health' && i.health?.state === 'problem',
+    reason: (i) => `${i.health!.target} after your deploy: ${i.health!.headline}`,
+  },
+  {
     id: 'deploy-unhealthy',
     bucket: 'now',
     when: (i) => i.kind === 'deploy' && !!i.deploy?.app && (BAD_HEALTH.includes(i.deploy.app.health) || BAD_PHASE.includes(i.deploy.app.phase ?? '')),
@@ -113,7 +127,7 @@ export const DEFAULT_RULES: Rule[] = [
     id: 'blocking-someone',
     bucket: 'now',
     when: (i, c) => !!i.waiting && hoursSince(i.waiting.since, c.now) >= c.blockingHours,
-    reason: (i, c) => `${i.waiting!.who} has been waiting ${duration(hoursSince(i.waiting!.since, c.now))} for your ${i.waiting!.for}`,
+    reason: (i, c) => `${i.waiting!.who} has been waiting ${duration(hoursSince(i.waiting!.since, c.now))} for your ${i.waiting!.for}${mrSize(i)}`,
   },
   {
     id: 'urgent-assigned',
@@ -122,10 +136,16 @@ export const DEFAULT_RULES: Rule[] = [
     reason: (i) => `${i.priority} priority, assigned to you`,
   },
   {
+    id: 'agent-mr-review',
+    bucket: 'today',
+    when: (i) => i.kind === 'review' && !!i.mr?.agent && !i.mr.draft && i.mr.ci !== 'failed',
+    reason: (i) => `${i.mr!.agent} MR to review${mrSize(i)}`,
+  },
+  {
     id: 'waiting-on-me',
     bucket: 'today',
     when: (i) => !!i.waiting,
-    reason: (i, c) => `${i.waiting!.who} is waiting for your ${i.waiting!.for} (${duration(hoursSince(i.waiting!.since, c.now))})`,
+    reason: (i, c) => `${i.waiting!.who} is waiting for your ${i.waiting!.for} (${duration(hoursSince(i.waiting!.since, c.now))})${mrSize(i)}`,
   },
   {
     id: 'agent-waiting',
@@ -173,6 +193,19 @@ export const DEFAULT_RULES: Rule[] = [
     reason: () => 'Approved and ready to merge',
   },
   {
+    id: 'my-agent-mr',
+    bucket: 'today',
+    when: (i) => i.kind === 'mr' && !!i.mine && !!i.mr?.agent && (i.mr.reviewers?.length ?? 0) === 0 && !i.mr.draft,
+    reason: (i) => `${i.mr!.agent} opened this for you: check it, then ask a reviewer${mrSize(i)}`,
+  },
+  {
+    id: 'my-mr-waiting-review',
+    bucket: 'today',
+    when: (i, c) =>
+      i.kind === 'mr' && !!i.mine && (i.mr?.reviewers?.length ?? 0) > 0 && ['not_approved', 'requested_changes', 'approvals_syncing'].includes(i.status ?? '') && hoursSince(i.createdAt, c.now) >= c.blockingHours,
+    reason: (i, c) => `Waiting ${duration(hoursSince(i.createdAt, c.now))} for review by ${i.mr!.reviewers!.join(', ')}`,
+  },
+  {
     id: 'my-mr-no-reviewer',
     bucket: 'today',
     when: (i, c) => i.kind === 'mr' && !!i.mine && i.status === 'no-reviewer' && hoursSince(i.createdAt, c.now) >= 24,
@@ -189,6 +222,24 @@ export const DEFAULT_RULES: Rule[] = [
       !!i.deploy.pipeline.finishedAt &&
       -minutesUntil(i.deploy.pipeline.finishedAt, c.now) >= c.deployStuckMinutes,
     reason: (i, c) => `Not deployed ${duration(-minutesUntil(i.deploy!.pipeline!.finishedAt!, c.now) / 60)} after the pipeline passed`,
+  },
+  {
+    id: 'health-unknown',
+    bucket: 'today',
+    when: (i) => i.kind === 'health' && i.health?.state === 'unknown',
+    reason: (i) => `Could not check ${i.health!.target} after your deploy: check needed`,
+  },
+  {
+    id: 'health-watching',
+    bucket: 'digest',
+    when: (i) => i.kind === 'health' && i.health?.state === 'watching',
+    reason: (i) => `Watching ${i.health!.target} after your deploy${i.health!.samples ? `: ${i.health!.headline}` : ''}`,
+  },
+  {
+    id: 'health-ok',
+    bucket: 'digest',
+    when: (i) => i.kind === 'health' && i.health?.state === 'ok',
+    reason: (i) => `${i.health!.target} healthy after your deploy: ${i.health!.headline}`,
   },
   {
     id: 'deploy-healthy',

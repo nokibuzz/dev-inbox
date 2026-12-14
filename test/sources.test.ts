@@ -119,8 +119,9 @@ describe('all synthetic sources over MCP', () => {
     sources = await syntheticSources();
     const { items, stats } = await pollAll(sources, NOW);
     expect(stats.map((s) => [s.source, s.toolCalls, s.errors])).toEqual([
-      // get_user, 6 parallel reads, then one target-branch pipeline per recent merge (4).
-      ['gitlab', 11, []],
+      // get_user, 6 parallel reads, one optional get_merge_request per open MR to review or mine (8),
+      // then one target-branch pipeline per recent merge (5).
+      ['gitlab', 20, []],
       ['jira', 3, []],
       ['calendar', 1, []],
       ['argocd', 1, []],
@@ -154,7 +155,7 @@ describe('all synthetic sources over MCP', () => {
     expect(JSON.stringify(t.buckets)).not.toContain('auth-service-prod: Healthy');
     expect(rules('digest')).toContain('app-unhealthy');
     // Names are unified across tools: GitLab's marko.p and Jira's "Marko P" are one person.
-    expect(t.buckets.now.map((c) => c.verdict.reason)).toContain('Marko P has been waiting 26h for your review');
+    expect(t.buckets.now.map((c) => c.verdict.reason)).toContain('Marko P has been waiting 26h for your review · 5 files · CI passed');
     // Red then green on the same branch stays quiet.
     expect(JSON.stringify(t.buckets)).not.toContain('Pipeline failed on dev.user/web-210');
     // Cancelled meetings are skipped; the design review links to the PAY-101 card.

@@ -12,6 +12,8 @@ export interface Changes {
   /** False when the directory is not a git repository (then nothing is shown). */
   repo: boolean;
   branch?: string;
+  /** The repository folder (git toplevel): with the branch, it links the agent to its MR. */
+  root?: string;
   files: number;
   insertions: number;
   deletions: number;
@@ -37,13 +39,21 @@ export function formatChanges(c: Changes | undefined): string | undefined {
 
 export async function readChanges(cwd: string, since: string, run: Runner = execRunner): Promise<Changes | undefined> {
   try {
-    const [branch, stat, untracked] = await Promise.all([
+    const [branch, stat, untracked, root] = await Promise.all([
       run('git', ['-C', cwd, 'rev-parse', '--abbrev-ref', 'HEAD'], 3000),
       run('git', ['-C', cwd, 'diff', 'HEAD', '--shortstat'], 5000),
       run('git', ['-C', cwd, 'ls-files', '--others', '--exclude-standard'], 5000),
+      run('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], 3000).catch(() => ''),
     ]);
     const b = branch.trim();
-    return { for: since, repo: true, branch: b && b !== 'HEAD' ? b : undefined, ...parseShortstat(stat), untracked: untracked.split('\n').filter(Boolean).length };
+    return {
+      for: since,
+      repo: true,
+      branch: b && b !== 'HEAD' ? b : undefined,
+      root: root.trim() || undefined,
+      ...parseShortstat(stat),
+      untracked: untracked.split('\n').filter(Boolean).length,
+    };
   } catch {
     return undefined; // not a git repo, git missing, or HEAD has no commits yet
   }

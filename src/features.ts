@@ -6,6 +6,7 @@
 export const FEATURES = {
   oauth: { default: true, description: 'OAuth sign-in for MCP servers (Google Calendar; later Outlook, Teams)' },
   discover: { default: true, description: 'Find Claude Code sessions with `claude agents --json` (no hooks needed)' },
+  ai: { default: false, description: 'Claude explains cards and suggests a cause for health problems (sends card summaries to the Anthropic API)' },
 } as const;
 
 export type Feature = keyof typeof FEATURES;

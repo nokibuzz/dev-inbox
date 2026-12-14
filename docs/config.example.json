@@ -132,5 +132,74 @@
       ],
       "when": "kind:deploy"
     }
-  ]
+  ],
+  "alerts": {
+    "desktop": true,
+    "brief": {
+      "morning": "09:00",
+      "evening": "17:30"
+    }
+  },
+  "health": {
+    "windowMinutes": 15,
+    "servers": {
+      "grafana": {
+        "transport": "stdio",
+        "command": "mcp-grafana",
+        "args": [
+          "--disable-write",
+          "--enabled-tools",
+          "datasource,prometheus,loki"
+        ],
+        "env": {
+          "GRAFANA_URL": "https://grafana.example.com",
+          "GRAFANA_SERVICE_ACCOUNT_TOKEN": "${GRAFANA_SERVICE_ACCOUNT_TOKEN}"
+        }
+      },
+      "sentry": {
+        "transport": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "@sentry/mcp-server@4.8.0"
+        ],
+        "env": {
+          "SENTRY_AUTH_TOKEN": "${SENTRY_AUTH_TOKEN}",
+          "MCP_SKILLS": "inspect"
+        }
+      }
+    },
+    "services": [
+      {
+        "name": "payments-api",
+        "match": "payments-api",
+        "prometheus": {
+          "datasourceUid": "prom",
+          "errorRate": "(sum(rate(http_server_requests_seconds_count{application=\"payments-api\",status=~\"5..\"}[5m])) or vector(0)) / sum(rate(http_server_requests_seconds_count{application=\"payments-api\"}[5m]))",
+          "latency": "histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{application=\"payments-api\"}[5m])))",
+          "units": {
+            "errorRate": "ratio",
+            "latency": "seconds"
+          }
+        },
+        "loki": {
+          "datasourceUid": "loki",
+          "query": "{app=\"payments-api\"} |~ \"(?i)(error|exception)\""
+        },
+        "sentry": {
+          "organizationSlug": "acme",
+          "projectSlug": "payments-api"
+        },
+        "http": {
+          "url": "https://payments.example.com/actuator/health"
+        }
+      }
+    ]
+  },
+  "ai": {
+    "models": {
+      "explain": "claude-haiku-5-5",
+      "health": "claude-opus-5-5"
+    }
+  }
 }

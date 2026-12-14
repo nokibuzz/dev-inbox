@@ -39,11 +39,16 @@ export function cardEnv({ card, bucket }: NewCard): Record<string, string> {
   };
 }
 
-export function runAutomations(automations: Automation[], cards: NewCard[], spawnFn: typeof spawn = spawn): number {
+/**
+ * `claim` (optional) returns false when another Dev Inbox process already ran this automation for this
+ * card, so the TUI and the daemon never run it twice.
+ */
+export function runAutomations(automations: Automation[], cards: NewCard[], spawnFn: typeof spawn = spawn, claim?: (key: string) => boolean): number {
   let started = 0;
   for (const c of cards) {
-    for (const a of automations) {
+    for (const [i, a] of automations.entries()) {
       if (!matches(a.on, c) || !Array.isArray(a.run) || a.run.length === 0) continue;
+      if (claim && !claim(`automation:${i}:${c.card.id}:${c.card.verdict.ruleId}`)) continue;
       const [cmd, ...args] = a.run;
       try {
         spawnFn(cmd!, args, { stdio: 'ignore', detached: true, shell: false, env: { ...process.env, ...cardEnv(c) } })

@@ -1,0 +1,66 @@
+{
+  "at": "2026-12-13T21:05:50.379Z",
+  "synthetic": true,
+  "condition": "tier0",
+  "summary": {
+    "scenarios": 8,
+    "verdictRight": 8,
+    "falseAlarms": 0,
+    "problemScenarios": 5,
+    "namesCauseA": 4,
+    "modelCalls": 0,
+    "modelErrors": 0
+  },
+  "rows": [
+    {
+      "id": "new-exception-in-sentry",
+      "verdict": "problem",
+      "verdictRight": true,
+      "advice": "Start with Sentry PAYW-7 in com.acme.settlement.SettlementWriter.flush: it first appeared after this deploy. Compare with the change (6 files). If it keeps getting worse, consider a rollback (your decision: Dev Inbox changes nothing).",
+      "namesCauseA": true
+    },
+    {
+      "id": "new-log-line-no-sentry",
+      "verdict": "problem",
+      "verdictRight": true,
+      "advice": "Start with the new error \"ERROR HikariPool-1 - Connection is not available, request timed out after 30000ms\": it was not in the logs before the deploy. Compare with the change (3 files). If it keeps getting worse, consider a rollback (your decision: Dev Inbox changes nothing).",
+      "namesCauseA": true
+    },
+    {
+      "id": "latency-only-new-downstream-call",
+      "verdict": "problem",
+      "verdictRight": true,
+      "advice": "Latency went up: look for a slower query or a slower downstream call in the change. Compare with the change (4 files). If it keeps getting worse, consider a rollback (your decision: Dev Inbox changes nothing).",
+      "namesCauseA": false
+    },
+    {
+      "id": "existing-error-grew",
+      "verdict": "problem",
+      "verdictRight": true,
+      "advice": "No new error, but \"ERROR RatesClient - SocketTimeoutException: Read timed out (rates provider)\" got more frequent (5× before, 31× after): start there. Compare with the change (1 files). If it keeps getting worse, consider a rollback (your decision: Dev Inbox changes nothing).",
+      "namesCauseA": true
+    },
+    {
+      "id": "health-endpoint-down",
+      "verdict": "problem",
+      "verdictRight": true,
+      "advice": "The health endpoint fails: check the pod logs and readiness first. Compare with the change (2 files). If it keeps getting worse, consider a rollback (your decision: Dev Inbox changes nothing).",
+      "namesCauseA": true
+    },
+    {
+      "id": "healthy-quiet",
+      "verdict": "ok",
+      "verdictRight": true
+    },
+    {
+      "id": "healthy-old-error-steady",
+      "verdict": "ok",
+      "verdictRight": true
+    },
+    {
+      "id": "tiny-rate-under-floor",
+      "verdict": "ok",
+      "verdictRight": true
+    }
+  ]
+}

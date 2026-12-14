@@ -1,3 +1,4 @@
+import type { InboxItem, SourceStats } from '../core/item.js';
 import { refreshLocal } from '../local/refresh.js';
 import { basename } from 'node:path';
 import { triageOptionsOf, type AppConfig } from '../config.js';
@@ -16,9 +17,16 @@ export interface Tick {
   at: Date;
   sessions: SessionRow[];
   view?: Visible;
+  /** Stats of the last source poll (errors, stale flags). */
+  stats?: SourceStats[];
+  /** True on the tick right after a source poll. */
+  polled?: boolean;
 }
 
-export async function* watch(config: AppConfig, opts: { now: () => Date; withSources: boolean; localMs?: number; signal?: AbortSignal }): AsyncGenerator<Tick> {
+export async function* watch(
+  config: AppConfig,
+  opts: { now: () => Date; withSources: boolean; localMs?: number; signal?: AbortSignal; extraItems?: () => InboxItem[] },
+): AsyncGenerator<Tick> {
   const local = await openLocal();
   const state = opts.withSources ? await openState(config) : undefined;
   const { sources } = opts.withSources ? await connectSources(config.sources) : { sources: [] };
@@ -27,17 +35,19 @@ export async function* watch(config: AppConfig, opts: { now: () => Date; withSou
   try {
     while (!opts.signal?.aborted) {
       const at = opts.now();
+      let polled = false;
       if (opts.withSources && Date.now() - polledAt >= config.pollSeconds * 1000) {
         result = await pollAll(sources, at);
         polledAt = Date.now();
+        polled = true;
       }
       await refreshLocal(local, at, config.features);
       const sessions = local.sessions().filter((s) => isLive(s, at));
       const view =
         opts.withSources && result && state
-          ? applyState(triage([...result.items, ...sessionItems(sessions)], at, undefined, triageOptionsOf(config)), state.list(), at)
+          ? applyState(triage([...result.items, ...sessionItems(sessions), ...(opts.extraItems?.() ?? [])], at, undefined, triageOptionsOf(config)), state.list(), at)
           : undefined;
-      yield { at, sessions, view };
+      yield { at, sessions, view, stats: result?.stats, polled };
       await new Promise((r) => setTimeout(r, opts.localMs ?? 2000));
     }
   } finally {

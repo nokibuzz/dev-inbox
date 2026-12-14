@@ -50,6 +50,8 @@ export function generateArgocd(now: Date): ArgoApp[] {
     app('web-app-prod', `registry.example.com/acme/web-app:${short(fakeSha('merge-acme/web-app-19'))}`, 'Healthy', 'Synced', 2.5 * 60),
     // My AUTH-30 merge passed CI an hour ago, but this app still runs an older image.
     app('auth-service-prod', `registry.example.com/platform/auth-service:${short(fakeSha('old-auth'))}`, 'Healthy', 'Synced', 5 * 60),
+    // My PAY-112 merge: Synced and Healthy 6 minutes ago. Grafana and Sentry (synthetic) show the problem.
+    app('payments-worker-prod', `registry.example.com/acme/payments-worker:${short(fakeSha('merge-acme/payments-api-24'))}`, 'Healthy', 'Synced', 6),
     // Not mine: someone else's app drifted.
     app('infra-workers-prod', `registry.example.com/acme/infra-workers:${short(fakeSha('workers'))}`, 'Healthy', 'OutOfSync', 20 * 60),
   ];

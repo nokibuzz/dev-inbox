@@ -129,15 +129,17 @@ describe('agent changes', () => {
     let calls = 0;
     const git = async (_cmd: string, args: string[]) => {
       calls++;
+      if (args.includes('--show-toplevel')) return '/work/payments-api\n';
       if (args.includes('rev-parse')) return 'fix/retry\n';
       if (args.includes('diff')) return ' 3 files changed, 40 insertions(+), 5 deletions(-)\n';
       return 'src/new.ts\n';
     };
     expect(await enrichSessions(store, git)).toBe(1);
     expect(await enrichSessions(store, git)).toBe(0);
-    expect(calls).toBe(3);
+    expect(calls).toBe(4); // branch, diff, new files, repository folder (for the MR join)
     const items = sessionItems(store.sessions());
     expect(items[0]?.ref).toBe('claude-code · payments-api · fix/retry · 3 files +40 −5 · 1 new');
+    expect(items[0]?.keys).toContain('ref:payments-api:fix/retry');
   });
 
   it('puts an agent that stopped with an error in NOW', () => {

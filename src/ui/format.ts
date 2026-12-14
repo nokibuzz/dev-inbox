@@ -12,6 +12,7 @@ export const KIND_LABEL: Record<ItemKind, string> = {
   app: 'APP',
   agent: 'AGENT',
   job: 'JOB',
+  health: 'HEALTH',
   other: 'OTHER',
 };
 

@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { stdin, stdout } from 'node:process';
 import { Writable } from 'node:stream';
 import { createInterface, type Interface } from 'node:readline/promises';
@@ -24,7 +24,10 @@ import { argocdSource, githubSource, gitlabSource, googleCalendarSource, INTEGRA
 import type { SourceConfig } from '../sources/types.js';
 import { writeSecrets } from '../secrets.js';
 import { formatDoctor, runDoctor } from './doctor.js';
-import { selfCommand } from './setup.js';
+import { selfCommand, splitCmd } from './setup.js';
+import type { AlertsConfig } from '../alerts.js';
+import { healthStep } from './initHealth.js';
+import { launchdPath, launchdPlist, startCommands, systemdPath, systemdUnit } from '../local/service.js';
 
 /**
  * `dev-inbox wizard` (alias `init`): a step-by-step setup. It asks which tools you use, asks for tokens (hidden input),
@@ -101,6 +104,9 @@ async function fetchCloudId(siteUrl: string): Promise<string | undefined> {
   }
 }
 
+/** Steps in the wizard; each can be skipped with Enter. */
+const STEPS = 7;
+
 export async function initCommand(args: string[] = []): Promise<number> {
   if (!stdin.isTTY) {
     console.error('dev-inbox wizard is interactive. Run it in a terminal.');
@@ -113,11 +119,17 @@ export async function initCommand(args: string[] = []): Promise<number> {
   const out = new MutableOutput();
   const rl = createInterface({ input: stdin, output: out, terminal: true });
   const p = new Prompt(rl, out);
+  // Secrets of an earlier run (tokens), so tests and fallbacks use the real values.
+  (await import('../secrets.js')).loadSecrets();
   const existing = readJsonFile<Partial<AppConfig>>(configPath());
   const sources = new Map<string, SourceConfig>((existing?.sources ?? []).map((s) => [s.id, s]));
   const secrets: Record<string, string> = {};
   const notes: string[] = [];
   const signIn: string[] = [];
+  /** Settings beside sources that this run changes (alerts, health checks). */
+  const extra: Partial<AppConfig> = {};
+  let installService = false;
+  let testHealth = false;
 
   try {
     console.log(`\n${bold('Dev Inbox setup')}`);
@@ -125,7 +137,7 @@ export async function initCommand(args: string[] = []): Promise<number> {
     console.log(existing ? 'A config exists. Sources you skip stay as they are.\n' : 'Skip any step with Enter. Run this again any time: dev-inbox wizard, or /wizard in the inbox.\n');
 
     // 1. Code hosting
-    console.log(bold('1/5 Code hosting'));
+    console.log(bold(`1/${STEPS} Code hosting`));
     const code = await p.choose('Which do you use?', ['GitLab', 'GitHub (experimental)']);
     if (code.includes(0)) {
       const url = await p.ask('GitLab URL', 'https://gitlab.com');
@@ -143,7 +155,7 @@ export async function initCommand(args: string[] = []): Promise<number> {
     }
 
     // 2. Issues
-    console.log(`\n${bold('2/5 Tickets')}`);
+    console.log(`\n${bold(`2/${STEPS} Tickets`)}`);
     if (await p.yes('Do you use Jira (Atlassian cloud)?', false)) {
       let site = await p.ask('Jira site', 'your-company.atlassian.net');
       if (!/^https?:\/\//.test(site)) site = `https://${site}`;
@@ -159,7 +171,7 @@ export async function initCommand(args: string[] = []): Promise<number> {
     }
 
     // 3. Deploys
-    console.log(`\n${bold('3/5 Deploys')}`);
+    console.log(`\n${bold(`3/${STEPS} Deploys`)}`);
     if (await p.yes('Do you deploy with Argo CD?', false)) {
       const url = await p.ask('Argo CD URL', 'https://argocd.your-company.com');
       console.log(dim('  Token: argocd account generate-token (read-only account recommended)'));
@@ -170,7 +182,7 @@ export async function initCommand(args: string[] = []): Promise<number> {
     }
 
     // 4. Calendar (OAuth), chat, cloud agents
-    console.log(`\n${bold('4/5 Calendar, chat, cloud agents')}`);
+    console.log(`\n${bold(`4/${STEPS} Calendar, chat, cloud agents`)}`);
     const oauthOn = featureOn('oauth', existing?.features);
     if (!oauthOn) console.log(dim('  OAuth is turned off (dev-inbox feature oauth on). Google Calendar skipped.'));
     else if (await p.yes('Do you use Google Calendar?', false)) {
@@ -191,7 +203,7 @@ export async function initCommand(args: string[] = []): Promise<number> {
     for (const i of INTEGRATIONS.filter((x) => x.unavailable)) console.log(`  – ${i.label}: ${dim(i.unavailable!)}`);
 
     // 5. Local agents
-    console.log(`\n${bold('5/5 Local agents')}`);
+    console.log(`\n${bold(`5/${STEPS} Local agents`)}`);
     const self = selfCommand();
     const home = homedir();
     const claudeSettingsPath = join(home, '.claude', 'settings.json');
@@ -263,20 +275,68 @@ export async function initCommand(args: string[] = []): Promise<number> {
         }
       }
     } else console.log(dim('  Codex not found. Skipped.'));
+
+    // 6. Alerts
+    console.log(`\n${bold(`6/${STEPS} Alerts`)}`);
+    const alerts: AlertsConfig = { ...existing?.alerts };
+    alerts.desktop = await p.yes('Desktop alerts when something needs you now?', existing?.notifications !== false && alerts.desktop !== false);
+    // Older configs may still hold phone push settings: they are no longer used.
+    delete (alerts as Record<string, unknown>).ntfy;
+    delete (alerts as Record<string, unknown>).quietHours;
+    if (alerts.desktop !== false) {
+      const had = alerts.brief?.morning || alerts.brief?.evening;
+      if (await p.yes('Daily brief: what waits in the morning, what got done in the evening?', Boolean(had))) {
+        const time = (v: string, fallback: string) => (/^\d{1,2}:\d{2}$/.test(v.trim()) ? v.trim() : v.trim() === '-' ? undefined : fallback);
+        const morning = time(await p.ask('Morning brief at (HH:MM, - for none)', alerts.brief?.morning ?? '09:00'), '09:00');
+        const evening = time(await p.ask('End-of-day summary at (HH:MM, - for none)', alerts.brief?.evening ?? '17:30'), '17:30');
+        alerts.brief = { ...alerts.brief, morning, evening };
+        console.log(`  ${dim('Sent by the background service (next question). Read them any time: dev-inbox brief, dev-inbox standup.')}`);
+      } else alerts.brief = undefined;
+    }
+    extra.alerts = alerts;
+
+    // 7. Post-deploy health
+    console.log(`\n${bold(`7/${STEPS} Health checks after a deploy`)}`);
+    const health = await healthStep(p, existing?.health, secrets, (s) => console.log(s), dim);
+    extra.health = health;
+    testHealth = !!health && (await p.yes('Test the health probes now (dev-inbox health test)?', true));
+
+    const serviceFile = process.platform === 'darwin' ? launchdPath() : process.platform === 'linux' ? systemdPath() : undefined;
+    if (serviceFile) {
+      installService = await p.yes(
+        existsSync(serviceFile)
+          ? 'Dev Inbox runs in the background already. Update its service file?'
+          : 'Keep Dev Inbox running in the background, so alerts come while the inbox is closed?',
+        // With no real sources the inbox shows demo data: no background service by default.
+        !existsSync(serviceFile) && (sources.size > 0 || !!existing?.sources) && Boolean(alerts.desktop !== false || alerts.brief || extra.health),
+      );
+    }
   } finally {
     rl.close();
   }
 
   // Write config and secrets.
   mkdirSync(devInboxHome(), { recursive: true, mode: 0o700 });
-  if (sources.size > 0) {
-    const config = { pollSeconds: 120, ...existing, sources: [...sources.values()] };
+  if (sources.size > 0 || Object.keys(extra).length) {
+    // Without sources the file keeps only settings, and the inbox shows SYNTHETIC demo sources.
+    const config = { pollSeconds: 120, ...existing, ...extra, ...(sources.size ? { sources: [...sources.values()] } : {}) };
     if (existsSync(configPath())) backup(configPath());
     writeFileSync(configPath(), `${JSON.stringify(config, null, 2)}\n`);
-    if (Object.keys(secrets).length) writeSecrets(secrets);
-    console.log(`\n✓ Saved ${configPath().replace(homedir(), '~')} (${[...sources.keys()].join(', ')})`);
-  } else console.log('\nNo sources chosen. The inbox keeps SYNTHETIC demo data; local agents still work.');
+    console.log(`\n✓ Saved ${configPath().replace(homedir(), '~')}${sources.size ? ` (${[...sources.keys()].join(', ')})` : ''}`);
+  }
+  if (Object.keys(secrets).length) writeSecrets(secrets);
+  if (sources.size === 0) console.log('No sources chosen. The inbox keeps SYNTHETIC demo data; local agents still work.');
+  if (installService) installBackgroundService();
+  if (extra.health && sources.size === 0 && !existing?.sources) notes.push('Health checks start after a deploy of your change: add GitLab (and Argo CD) so Dev Inbox sees deploys. Until then the demo data is used.');
   for (const n of notes) console.log(`• ${n}`);
+  if (testHealth && (sources.size || existing?.sources)) {
+    console.log(`\n${bold('Testing the health probes…')}`);
+    const { loadSecrets } = await import('../secrets.js');
+    loadSecrets();
+    const { healthCommand } = await import('./health.js');
+    const { loadConfig } = await import('../config.js');
+    if ((await healthCommand(await loadConfig(), ['test'], new Date())) !== 0) console.log('Some probes failed. Fix the config, then: dev-inbox health test');
+  }
   for (const id of signIn) {
     console.log(`\n${bold(`Sign in: ${id}`)}`);
     const { loginCommand } = await import('./login.js');
@@ -302,4 +362,25 @@ function claudeVersion(): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** Writes the launchd agent (macOS) or systemd user unit (Linux) for `dev-inbox daemon` and starts it. */
+function installBackgroundService(): void {
+  const argv = splitCmd(selfCommand());
+  const env = process.env.DEV_INBOX_HOME ? { DEV_INBOX_HOME: process.env.DEV_INBOX_HOME } : undefined;
+  const file = process.platform === 'darwin' ? launchdPath() : systemdPath();
+  const body = process.platform === 'darwin' ? launchdPlist(argv, { logPath: join(devInboxHome(), 'daemon.log'), env }) : systemdUnit(argv, { env });
+  mkdirSync(dirname(file), { recursive: true });
+  if (existsSync(file)) backup(file);
+  writeFileSync(file, body);
+  const steps = startCommands();
+  steps.forEach((cmd, i) => {
+    try {
+      execFileSync(cmd[0]!, cmd.slice(1), { stdio: 'ignore', timeout: 10_000 });
+    } catch {
+      // `launchctl bootout` fails when the agent was not loaded yet: that is fine. Only the last step counts.
+      if (i === steps.length - 1) console.log(`  Could not start it. Run: ${cmd.join(' ')}`);
+    }
+  });
+  console.log(`✓ Background service: ${file.replace(homedir(), '~')} (log: ${join(devInboxHome(), 'daemon.log').replace(homedir(), '~')})`);
 }
