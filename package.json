@@ -1,6 +1,6 @@
 {
   "name": "dev-inbox",
-  "version": "0.0.1",
+  "version": "0.2.0",
   "description": "A terminal inbox that ranks Jira and GitLab notifications. An MCP host.",
   "type": "module",
   "bin": {

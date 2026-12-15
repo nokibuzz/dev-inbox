@@ -66,7 +66,8 @@ same view every run).
 
 ```bash
 node dist/cli.js wizard    # step by step: sources, tokens, agent hooks (also /wizard inside the inbox)
-node dist/cli.js doctor    # what works (✓), what to fix (✗), what is off (–)
+node dist/cli.js doctor    # what works (✓), what to fix (✗), what is off (–), not tested (? with --offline)
+node dist/cli.js doctor --copy   # the same, redacted (no hosts, e-mails, tokens, home path), for a bug report
 node dist/cli.js           # the inbox
 ```
 
@@ -80,9 +81,17 @@ writes:
 - `~/.dev-inbox/config.json`: your sources and settings. No secrets.
 - `~/.dev-inbox/secrets.env` (mode 600): tokens. The config refers to them as `${GITLAB_TOKEN}`.
 
-The wizard changes `~/.claude/settings.json` (hooks, status line) and `~/.codex/config.toml` (`notify`) only after you
-say yes, and it makes a backup first. A source with a missing token is turned off, not fatal. The inbox and
-`doctor` say which feature is off and why.
+The wizard changes `~/.claude/settings.json` (hooks, status line) and `~/.codex/hooks.json` (Codex hooks; approve
+them once with `/hooks` in Codex) only after you say yes, and it makes a backup first.
+
+**Running it again** is safe. For each source you set up before it asks: **keep**, **reconfigure** or **turn off**
+(turned off shows as `–` in doctor, not `✗`). Leave a token empty and it offers to **set that source up later**: the
+source is saved but stays off until you add the token.
+
+**Doctor tests real queries.** For each source it connects, checks the tools, and runs the source's read-only
+poll once, the same calls the inbox makes. A server that lists its tools but refuses the query (a 401 from Jira,
+for example) shows as `✗ … query failed`, with a hint: sign-in rejected, no permission, not found, or no answer
+(VPN). `--offline` skips the network and marks configured sources `? not tested`.
 
 ```
 Dev Inbox doctor
@@ -248,6 +257,11 @@ dev-inbox events | jq -c 'select(.type == "card.added" and .bucket == "now")'   
 dev-inbox status                    # ▲6 now · 7 today · ◐ 1 agent waiting · focus 32m
 ```
 
+- **Events stream** (`dev-inbox events`, protocol 1): the first line is `{"type":"ready","version":…,"protocol":1}`,
+  then `session`, `card.added`, `card.changed`, `card.removed`, and `source` lines when a source starts or stops
+  failing (`{"type":"source","id":"jira","ok":false,"error":"…401…"}`). ViperTerm's inbox panel reads it.
+- **Version check** (`dev-inbox version --json`): version, events protocol and the commands this checkout has,
+  so a tool can tell an old checkout before it relies on it.
 - **MCP server** (`dev-inbox mcp`): your agents can ask what needs you (`get_inbox`, `get_card`) and report
   their own state (`report_status`). Answers are short summaries with links.
 - **Status line** for the Claude Code statusline, tmux or starship. It reads a snapshot, so it never calls a server.

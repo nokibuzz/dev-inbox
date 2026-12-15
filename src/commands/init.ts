@@ -93,6 +93,39 @@ function backup(path: string): string | undefined {
   return to;
 }
 
+/**
+ * A source from an earlier run: keep it, set it up again, or turn it off. Skipping must never leave a
+ * source you cannot use switched on (doctor would show it as broken instead of off).
+ */
+export type ExistingChoice = 'new' | 'keep' | 'reconfigure' | 'off';
+export function existingChoice(answer: string): Exclude<ExistingChoice, 'new'> {
+  const a = answer.trim().toLowerCase();
+  return a.startsWith('r') ? 'reconfigure' : a.startsWith('o') || a.startsWith('t') ? 'off' : 'keep';
+}
+
+async function existingStep(p: Prompt, sources: Map<string, SourceConfig>, id: string, label: string): Promise<ExistingChoice> {
+  const s = sources.get(id);
+  if (!s) return 'new';
+  console.log(`  ${label} is set up${s.enabled === false ? ' (turned off)' : ''}.`);
+  const choice = existingChoice(await p.ask(`  Keep, reconfigure or turn off? ${dim('k / r / o')}`, 'k'));
+  if (choice === 'off') {
+    sources.set(id, { ...s, enabled: false });
+    console.log(dim(`  ${label} turned off: doctor shows it as off. On again: dev-inbox source ${id} on`));
+  }
+  return choice;
+}
+
+/** No token typed and none saved: offer to keep the source off until there is one. */
+async function tokenLater(p: Prompt, sources: Map<string, SourceConfig>, id: string, label: string, typed: boolean, envName: string): Promise<void> {
+  if (typed || process.env[envName]) return;
+  const later = await p.yes(`  No ${label} token. Set it up later (${label} stays off until then)?`, true);
+  const s = sources.get(id);
+  if (later && s) {
+    sources.set(id, { ...s, enabled: false });
+    console.log(dim(`  ${label} saved, turned off. Later: dev-inbox wizard, or add ${envName} to secrets.env and run dev-inbox source ${id} on`));
+  } else console.log(dim(`  ${label} stays on without a token: doctor shows "${envName} not set" until you add it.`));
+}
+
 /** Atlassian publishes the cloud id of a site at /_edge/tenant_info (no auth). */
 async function fetchCloudId(siteUrl: string): Promise<string | undefined> {
   try {
@@ -134,29 +167,36 @@ export async function initCommand(args: string[] = []): Promise<number> {
   try {
     console.log(`\n${bold('Dev Inbox setup')}`);
     console.log(`Writes ${configPath().replace(homedir(), '~')} and secrets.env (mode 600). Every source is read-only.`);
-    console.log(existing ? 'A config exists. Sources you skip stay as they are.\n' : 'Skip any step with Enter. Run this again any time: dev-inbox wizard, or /wizard in the inbox.\n');
+    console.log(existing ? 'A config exists. For each source you set up before: keep it, reconfigure it, or turn it off.\n' : 'Skip any step with Enter. Run this again any time: dev-inbox wizard, or /wizard in the inbox.\n');
 
     // 1. Code hosting
     console.log(bold(`1/${STEPS} Code hosting`));
-    const code = await p.choose('Which do you use?', ['GitLab', 'GitHub (experimental)']);
+    const glState = await existingStep(p, sources, 'gitlab', 'GitLab');
+    const ghState = await existingStep(p, sources, 'github', 'GitHub');
+    const offer = [glState === 'new' ? 'GitLab' : '', ghState === 'new' ? 'GitHub (experimental)' : ''].filter(Boolean);
+    const picked = offer.length ? (await p.choose('Which do you use?', offer)).map((i) => offer[i]) : [];
+    const code = [glState === 'reconfigure' || picked.includes('GitLab') ? 0 : -1, ghState === 'reconfigure' || picked.includes('GitHub (experimental)') ? 1 : -1];
     if (code.includes(0)) {
       const url = await p.ask('GitLab URL', 'https://gitlab.com');
       console.log(dim(`  Create a token: ${url.replace(/\/+$/, '')}/-/user_settings/personal_access_tokens  scope: read_api`));
       const token = await p.secret('GitLab token');
       if (token) secrets.GITLAB_TOKEN = token;
       sources.set('gitlab', gitlabSource(url));
+      await tokenLater(p, sources, 'gitlab', 'GitLab', Boolean(token), 'GITLAB_TOKEN');
     }
     if (code.includes(1)) {
       console.log(dim('  Create a fine-grained token: https://github.com/settings/personal-access-tokens  access: notifications, pull requests (read)'));
       const token = await p.secret('GitHub token');
       if (token) secrets.GITHUB_TOKEN = token;
       sources.set('github', githubSource());
+      await tokenLater(p, sources, 'github', 'GitHub', Boolean(token), 'GITHUB_TOKEN');
       notes.push('GitHub support is experimental: it reads notifications only and is not tested against the real server yet.');
     }
 
     // 2. Issues
     console.log(`\n${bold(`2/${STEPS} Tickets`)}`);
-    if (await p.yes('Do you use Jira (Atlassian cloud)?', false)) {
+    const jiraState = await existingStep(p, sources, 'jira', 'Jira');
+    if (jiraState === 'reconfigure' || (jiraState === 'new' && (await p.yes('Do you use Jira (Atlassian cloud)?', false)))) {
       let site = await p.ask('Jira site', 'your-company.atlassian.net');
       if (!/^https?:\/\//.test(site)) site = `https://${site}`;
       const cloudId = (await fetchCloudId(site)) ?? (await p.ask('Cloud id (not found automatically)'));
@@ -168,17 +208,20 @@ export async function initCommand(args: string[] = []): Promise<number> {
       if (email && token) secrets.ATLASSIAN_AUTH = Buffer.from(`${email}:${token}`).toString('base64');
       const statuses = await p.ask('Status that means "waiting for my approval"', 'Awaiting Approval');
       sources.set('jira', jiraSource({ siteUrl: site, cloudId, approvalStatuses: statuses.split(',').map((s) => s.trim()).filter(Boolean) }));
+      await tokenLater(p, sources, 'jira', 'Jira', Boolean(email && token), 'ATLASSIAN_AUTH');
     }
 
     // 3. Deploys
     console.log(`\n${bold(`3/${STEPS} Deploys`)}`);
-    if (await p.yes('Do you deploy with Argo CD?', false)) {
+    const argoState = await existingStep(p, sources, 'argocd', 'Argo CD');
+    if (argoState === 'reconfigure' || (argoState === 'new' && (await p.yes('Do you deploy with Argo CD?', false)))) {
       const url = await p.ask('Argo CD URL', 'https://argocd.your-company.com');
       console.log(dim('  Token: argocd account generate-token (read-only account recommended)'));
       const token = await p.secret('Argo CD token');
       if (token) secrets.ARGOCD_TOKEN = token;
       const search = await p.ask('Only apps whose name contains (optional, e.g. -prod)');
       sources.set('argocd', argocdSource({ baseUrl: url, search: search || undefined }));
+      await tokenLater(p, sources, 'argocd', 'Argo CD', Boolean(token), 'ARGOCD_TOKEN');
     }
 
     // 4. Calendar (OAuth), chat, cloud agents

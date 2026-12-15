@@ -19,20 +19,22 @@ import {
 } from '../local/install.js';
 import { connect } from '../mcp/connect.js';
 import { INTEGRATIONS } from '../sources/catalog.js';
+import { createAdapter } from '../sources/registry.js';
+import { pollSource } from '../sources/runner.js';
 import type { SourceConfig } from '../sources/types.js';
 
 /**
  * `dev-inbox doctor`: one line per feature. ✓ works, ✗ set up but broken, – not set up (feature off).
  * "Not set up" is not an error: that feature is simply off.
  */
-export type CheckState = 'ok' | 'fix' | 'off';
+export type CheckState = 'ok' | 'fix' | 'off' | 'untested';
 export interface Check {
   name: string;
   state: CheckState;
   detail: string;
 }
 
-const ICON: Record<CheckState, string> = { ok: '✓', fix: '✗', off: '–' };
+const ICON: Record<CheckState, string> = { ok: '✓', fix: '✗', off: '–', untested: '?' };
 const tilde = (p: string) => p.replace(homedir(), '~');
 
 export function formatDoctor(checks: Check[], color = false): string {
@@ -40,11 +42,27 @@ export function formatDoctor(checks: Check[], color = false): string {
   const width = Math.max(...checks.map((c) => c.name.length)) + 2;
   const lines = checks.map((c) => `  ${paint(c.state, ICON[c.state])} ${c.name.padEnd(width)}${c.detail}`);
   const count = (s: CheckState) => checks.filter((c) => c.state === s).length;
-  const summary = [`${count('ok')} ok`, count('fix') ? `${count('fix')} to fix` : '', count('off') ? `${count('off')} off` : ''].filter(Boolean).join(' · ');
+  const summary = [`${count('ok')} ok`, count('fix') ? `${count('fix')} to fix` : '', count('off') ? `${count('off')} off` : '', count('untested') ? `${count('untested')} not tested (offline)` : ''].filter(Boolean).join(' · ');
   return ['Dev Inbox doctor', ...lines, '', summary, count('fix') || count('off') ? 'Fix or add: dev-inbox wizard' : ''].filter((l, i, a) => l || i < a.length - 1).join('\n');
 }
 
-async function checkSource(s: SourceConfig, tools: string[], timeoutMs: number): Promise<Check> {
+/** Why a call failed, in words a developer can act on. */
+export function explainError(msg: string): string {
+  if (/not signed in/i.test(msg)) return '';
+  if (/\b401\b|unauthori[sz]ed/i.test(msg)) return ' → sign-in rejected: token wrong or expired, or this user may not use the MCP server (ask your admin)';
+  if (/\b403\b|forbidden/i.test(msg)) return ' → no permission: missing token scope or project access';
+  if (/\b404\b|not found/i.test(msg)) return ' → not found: wrong site URL, or the tool or user does not exist on this server';
+  if (/no answer in|timed? ?out|ETIMEDOUT/i.test(msg)) return ' → no answer: VPN off or server unreachable';
+  return '';
+}
+
+const short = (msg: string, n = 110) => msg.replace(/\s+/g, ' ').slice(0, n);
+
+/**
+ * Connects, checks the tools, then runs the source's real read-only poll once (the same calls the inbox
+ * makes). "Connected" alone is not enough: a server can list its tools and still refuse every query.
+ */
+async function checkSource(s: SourceConfig, tools: string[], timeoutMs: number, probe = true): Promise<Check> {
   const started = Date.now();
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -53,7 +71,17 @@ async function checkSource(s: SourceConfig, tools: string[], timeoutMs: number):
         const conn = await connect(s.id, s.server);
         try {
           const { tools: list } = await conn.client.listTools();
-          return list.map((t) => t.name);
+          const names = list.map((t) => t.name);
+          const missing = tools.filter((t) => !names.includes(t));
+          if (missing.length || !probe) return { missing, query: undefined };
+          let adapter;
+          try {
+            adapter = createAdapter(s);
+          } catch {
+            return { missing, query: undefined };
+          }
+          const { stats } = await pollSource({ adapter, conn, config: s }, new Date());
+          return { missing, query: stats };
         } finally {
           await conn.close().catch(() => {});
         }
@@ -62,14 +90,19 @@ async function checkSource(s: SourceConfig, tools: string[], timeoutMs: number):
         timer = setTimeout(() => reject(new Error(`no answer in ${timeoutMs / 1000}s`)), timeoutMs);
       }),
     ]);
-    const missing = tools.filter((t) => !result.includes(t));
     const ms = Date.now() - started;
-    if (missing.length) return { name: s.id, state: 'fix', detail: `connected, but tools missing: ${missing.join(', ')}` };
-    return { name: s.id, state: 'ok', detail: `connected · ${tools.length}/${tools.length} tools · ${ms} ms` };
+    if (result.missing.length) return { name: s.id, state: 'fix', detail: `connected, but tools missing: ${result.missing.join(', ')}` };
+    const toolsText = `${tools.length}/${tools.length} tools`;
+    const q = result.query;
+    if (!q) return { name: s.id, state: 'ok', detail: `connected · ${toolsText} · ${ms} ms` };
+    if (q.errors.length) {
+      const first = q.errors[0] ?? '';
+      return { name: s.id, state: 'fix', detail: `connected · ${toolsText} · query failed (${q.errors.length}/${q.toolCalls} calls): ${short(first)}${explainError(q.errors.join(' '))}` };
+    }
+    return { name: s.id, state: 'ok', detail: `connected · ${toolsText} · query ok, ${q.items} item${q.items === 1 ? '' : 's'} · ${ms} ms` };
   } catch (err) {
-    const msg = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').slice(0, 90);
-    const hint = /not signed in/.test(msg) ? '' : /401|403|unauthor|forbidden/i.test(msg) ? ' → token wrong or missing scope' : '';
-    return { name: s.id, state: 'fix', detail: `cannot connect: ${msg}${hint}` };
+    const msg = short(err instanceof Error ? err.message : String(err), 90);
+    return { name: s.id, state: 'fix', detail: `cannot connect: ${msg}${explainError(msg)}` };
   } finally {
     clearTimeout(timer);
   }
@@ -178,7 +211,7 @@ export async function runDoctor(opts: { config?: string; offline?: boolean; time
     const off = disabled.find((d) => (integration.matchesId ? integration.matchesId(d.id) : d.id === integration.id));
     if (source) {
       seen.add(source.id);
-      sourceChecks.push(opts.offline ? Promise.resolve({ name: source.id, state: 'ok', detail: 'configured (not tested: --offline)' }) : checkSource(source, integration.tools?.(source) ?? [], opts.timeoutMs ?? 15_000));
+      sourceChecks.push(opts.offline ? Promise.resolve({ name: source.id, state: 'untested', detail: 'configured, not tested (--offline): run doctor without --offline to test the server' }) : checkSource(source, integration.tools?.(source) ?? [], opts.timeoutMs ?? 15_000));
     } else if (off) {
       seen.add(off.id);
       const state: CheckState = /disabled|feature off/.test(off.reason) ? 'off' : 'fix';
@@ -194,7 +227,7 @@ export async function runDoctor(opts: { config?: string; offline?: boolean; time
     }
   }
   // Sources the catalog does not know (custom declarative ones) still get a connection test.
-  for (const s of configured.filter((x) => !seen.has(x.id))) sourceChecks.push(opts.offline ? Promise.resolve({ name: s.id, state: 'ok', detail: 'configured' }) : checkSource(s, [], opts.timeoutMs ?? 15_000));
+  for (const s of configured.filter((x) => !seen.has(x.id))) sourceChecks.push(opts.offline ? Promise.resolve({ name: s.id, state: 'untested', detail: 'configured, not tested (--offline)' }) : checkSource(s, [], opts.timeoutMs ?? 15_000));
   for (const d of disabled.filter((x) => !seen.has(x.id))) sourceChecks.push(Promise.resolve({ name: d.id, state: 'fix', detail: d.reason }));
   checks.push(...(await Promise.all(sourceChecks)));
   checks.push(await discoveryCheck(config));
@@ -246,8 +279,31 @@ async function discoveryCheck(config: AppConfig): Promise<Check> {
   }
 }
 
+/**
+ * A doctor report safe to paste into a bug report: no host names, e-mail addresses, home paths or
+ * token-like strings. Versions on top, so whoever reads it can reproduce it.
+ */
+export function redactReport(text: string, home = homedir()): string {
+  return text
+    .split(home)
+    .join('~')
+    .replace(/https?:\/\/[^\s/'"]+/gi, (m) => `${m.split('://')[0]}://<host>`)
+    .replace(/\b[\w.+-]+@[\w-]+(\.[\w-]+)+\b/g, '<email>')
+    .replace(/\b(glpat|ghp|github_pat|xox[abp]|ATATT|sk-[a-z]+)[-_\w]{8,}/gi, '<token>')
+    .replace(/\b([a-z0-9-]+\.)+(com|net|org|io|se|rs|cloud|internal|local|corp)\b/gi, '<host>');
+}
+
 export async function doctorCommand(args: string[], config?: string): Promise<number> {
   const checks = await runDoctor({ config, offline: args.includes('--offline') });
+  if (args.includes('--copy')) {
+    const { VERSION } = await import('../version.js');
+    const os = await import('node:os');
+    const report = redactReport([`dev-inbox ${VERSION} · node v${process.versions.node} · ${os.platform()} ${os.release()} ${os.arch()}`, formatDoctor(checks, false)].join('\n'));
+    console.log(report);
+    const copied = spawnSync('pbcopy', { input: report }).status === 0;
+    console.error(copied ? '\nCopied (redacted). Check it once more before you share it.' : '\nRedacted. Copy it from above.');
+    return checks.some((c) => c.state === 'fix') ? 1 : 0;
+  }
   if (args.includes('--json')) console.log(JSON.stringify(checks, null, 2));
   else console.log(formatDoctor(checks, process.stdout.isTTY));
   return checks.some((c) => c.state === 'fix') ? 1 : 0;

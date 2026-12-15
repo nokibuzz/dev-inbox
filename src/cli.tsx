@@ -10,7 +10,8 @@ usage:
   dev-inbox [--config file] [--demo] [--once] [--interval s]  the inbox (TUI), or one JSON poll with --once
   dev-inbox wizard (or init)                                step-by-step setup: sources, tokens, agent hooks
   dev-inbox guide                                           the inbox with the guide open (also /guide inside)
-  dev-inbox doctor [--offline] [--json]                     what works, what is off, what to fix
+  dev-inbox doctor [--offline] [--json] [--copy]            what works, what is off, what to fix (--copy: redacted, for a bug report)
+  dev-inbox version [--json]                                version, events protocol and commands (for ViperTerm and scripts)
   dev-inbox demo                                            1-minute preview with fake agents and jobs
   dev-inbox login <source> | logout <source>                OAuth sign-in (e.g. Google Calendar), opens a browser
   dev-inbox feature [name] [on|off]                         list or switch feature flags (oauth)
@@ -39,7 +40,7 @@ all sources are SYNTHETIC (demo data). Local agents and jobs are always real.
 
 quietSqliteWarning();
 const argv = process.argv.slice(2);
-const command = argv[0] && !argv[0].startsWith('-') ? argv[0] : 'tui';
+const command = argv[0] === '--version' || argv[0] === '-v' ? 'version' : argv[0] && !argv[0].startsWith('-') ? argv[0] : 'tui';
 const rest = command === 'tui' ? argv : argv.slice(1);
 const clock = () => (process.env.DEV_INBOX_NOW ? new Date(process.env.DEV_INBOX_NOW) : new Date());
 
@@ -203,6 +204,11 @@ switch (command) {
     const { loadConfig } = await import('./config.js');
     const { tuiCommand } = await import('./commands/tui.js');
     await tuiCommand(await loadConfig(option(rest, '--config'), { demo: rest.includes('--demo') }), { once: false, now: clock, guide: 'always' });
+    break;
+  }
+  case 'version': {
+    const { VERSION, EVENTS_PROTOCOL, COMMANDS } = await import('./version.js');
+    console.log(rest.includes('--json') ? JSON.stringify({ name: 'dev-inbox', version: VERSION, eventsProtocol: EVENTS_PROTOCOL, commands: COMMANDS, node: process.versions.node }) : `dev-inbox ${VERSION} (events protocol ${EVENTS_PROTOCOL})`);
     break;
   }
   case 'help':

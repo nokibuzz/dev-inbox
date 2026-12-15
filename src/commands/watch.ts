@@ -66,7 +66,28 @@ export type InboxEvent =
   | { type: 'session'; id: string; kind: string; tool: string; where: string; state: string; waitingFor?: string; detail?: string; exitCode?: number; at: string }
   | { type: 'session.end'; id: string; at: string }
   | { type: 'card.added' | 'card.changed'; id: string; bucket: Bucket; rule: string; reason: string; title: string; ref?: string; url?: string; at: string; synthetic?: boolean }
-  | { type: 'card.removed'; id: string; title: string; at: string };
+  | { type: 'card.removed'; id: string; title: string; at: string }
+  /** First line of the stream: who is talking, so a reader can check it understands the stream. */
+  | { type: 'ready'; id: 'dev-inbox'; version: string; protocol: number; synthetic: boolean; at: string }
+  /** A source's health after a poll: ok, or the error that kept its cards from loading. */
+  | { type: 'source'; id: string; ok: boolean; error?: string; stale?: boolean; items: number; at: string };
+
+/** Source health events for the sources whose state changed since the last tick. */
+export function sourceEvents(prev: SourceStats[] | undefined, next: SourceStats[] | undefined, at: string): InboxEvent[] {
+  if (!next) return [];
+  const before = new Map((prev ?? []).map((s) => [s.source, s]));
+  const events: InboxEvent[] = [];
+  for (const s of next) {
+    const ok = s.errors.length === 0;
+    const error = ok ? undefined : s.errors.filter((e) => !e.startsWith('showing data from')).join('; ').slice(0, 300) || s.errors[0];
+    const p = before.get(s.source);
+    const pOk = p ? p.errors.length === 0 : undefined;
+    const pErr = p && !pOk ? p.errors.filter((e) => !e.startsWith('showing data from')).join('; ').slice(0, 300) || p.errors[0] : undefined;
+    if (pOk === ok && pErr === error) continue;
+    events.push({ type: 'source', id: s.source, ok, ...(error ? { error } : {}), ...(s.stale ? { stale: true } : {}), items: s.items, at });
+  }
+  return events;
+}
 
 /** What changed between two ticks. Pure, so it is easy to test. */
 export function diffTicks(prev: Tick | undefined, next: Tick): InboxEvent[] {
@@ -115,6 +136,10 @@ export function formatEvent(e: InboxEvent): string {
       return `${time} session ended ${e.id}`;
     case 'card.removed':
       return `${time} gone: ${e.title}`;
+    case 'ready':
+      return `${time} dev-inbox ${e.version} ready`;
+    case 'source':
+      return `${time} source ${e.id}: ${e.ok ? `ok (${e.items})` : `failing: ${e.error}`}`;
     default:
       return `${time} ${e.type === 'card.added' ? 'new' : 'now'} ${e.bucket.toUpperCase()}: ${e.reason} · ${e.title}`;
   }
@@ -127,6 +152,11 @@ export async function eventsCommand(config: AppConfig, args: string[], now: () =
   process.on('SIGINT', () => controller.abort());
   process.on('SIGTERM', () => controller.abort());
   let prev: Tick | undefined;
+  let lastStats: SourceStats[] | undefined;
+  if (!text) {
+    const { VERSION, EVENTS_PROTOCOL } = await import('../version.js');
+    console.log(JSON.stringify({ type: 'ready', id: 'dev-inbox', version: VERSION, protocol: EVENTS_PROTOCOL, synthetic: Boolean(config.synthetic), at: now().toISOString() }));
+  }
   for await (const tick of watch(config, { now, withSources, signal: controller.signal })) {
     // The first tick is the baseline: nothing is reported, unless --initial reports it as "added".
     // Sources answer a little later than local sessions: the first tick with a view is the card baseline.
@@ -136,6 +166,10 @@ export async function eventsCommand(config: AppConfig, args: string[], now: () =
     else if (tick.view && !prev.view) events = diffTicks(prev, { ...tick, view: undefined });
     else events = diffTicks(prev, tick);
     // Demo data says so in the stream too, so a reader (ViperTerm's panel) can label it.
+    if (tick.stats) {
+      events.push(...sourceEvents(lastStats, tick.stats, tick.at.toISOString()));
+      lastStats = tick.stats;
+    }
     for (const e of events) console.log(text ? formatEvent(e) : JSON.stringify(config.synthetic && e.type.startsWith('card') ? { ...e, synthetic: true } : e));
     prev = tick;
   }
