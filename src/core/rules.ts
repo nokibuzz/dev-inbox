@@ -9,6 +9,10 @@ export interface RuleContext {
   blockingHours: number;
   /** A meeting starting within this many minutes goes to "now". */
   meetingSoonMinutes: number;
+  /** A passed pipeline with no deploy after this many minutes is worth a look. */
+  deployStuckMinutes: number;
+  /** False when no Argo CD source is set up: then "not deployed yet" means nothing. */
+  deployTracking?: boolean;
 }
 
 export interface Verdict {
@@ -27,14 +31,38 @@ export interface Rule {
   reason: (item: InboxItem, ctx: RuleContext) => string;
 }
 
+/** " · 7 files · CI passed" for review decisions, when the source gave the detail. */
+function mrSize(i: InboxItem): string {
+  if (!i.mr) return '';
+  const parts = [i.mr.files !== undefined ? `${i.mr.files} file${i.mr.files === 1 ? '' : 's'}` : '', i.mr.ci ? `CI ${CI_WORD[i.mr.ci] ?? i.mr.ci}` : ''].filter(Boolean);
+  return parts.length ? ` · ${parts.join(' · ')}` : '';
+}
+const CI_WORD: Record<string, string> = { success: 'passed', failed: 'failed', running: 'running', pending: 'pending', canceled: 'canceled' };
+
 const hoursSince = (iso: string, now: Date) => (now.getTime() - new Date(iso).getTime()) / 3_600_000;
 const minutesUntil = (iso: string, now: Date) => (new Date(iso).getTime() - now.getTime()) / 60_000;
 
+function runtime(i: InboxItem): string {
+  const s = i.session;
+  if (!s) return '?';
+  return duration((new Date(s.since).getTime() - new Date(s.startedAt).getTime()) / 3_600_000);
+}
+
 export function duration(hours: number): string {
+  if (hours < 1 / 60) return `${Math.max(1, Math.round(hours * 3600))}s`;
   if (hours < 1) return `${Math.max(1, Math.round(hours * 60))} min`;
   if (hours < 48) return `${Math.round(hours)}h`;
   return `${Math.round(hours / 24)} days`;
 }
+
+const BAD_HEALTH = ['Degraded', 'Missing'];
+const BAD_PHASE = ['Failed', 'Error'];
+/** "OPS-70" if the title has a ticket key, else "!21" from the MR ref. */
+const shortRef = (i: InboxItem) => /\b[A-Z][A-Z0-9]{1,9}-\d+\b/.exec(i.title)?.[0] ?? (i.ref?.match(/![0-9]+$/)?.[0] ?? i.title);
+
+const where = (i: InboxItem) => i.session?.cwd?.split('/').filter(Boolean).pop() ?? 'unknown dir';
+const toolName = (tool: string) => ({ 'claude-code': 'Claude Code', codex: 'Codex' })[tool] ?? tool;
+const sinceH = (i: InboxItem, c: RuleContext) => hoursSince(i.session?.since ?? i.createdAt, c.now);
 
 const clock = (iso: string) =>
   new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
@@ -51,6 +79,45 @@ export const DEFAULT_RULES: Rule[] = [
     reason: (i, c) => `Starts in ${Math.round(minutesUntil(i.meeting!.start, c.now))} min`,
   },
   {
+    id: 'agent-needs-permission',
+    bucket: 'now',
+    when: (i) => i.kind === 'agent' && i.session?.state === 'waiting' && i.session.waitingFor === 'permission',
+    reason: (i, c) => `${toolName(i.session!.tool)} in ${where(i)} needs your permission (${duration(sinceH(i, c))})`,
+  },
+  {
+    id: 'agent-failed',
+    bucket: 'now',
+    when: (i, c) => i.kind === 'agent' && i.session?.state === 'failed' && sinceH(i, c) <= 4,
+    reason: (i, c) => `${toolName(i.session!.tool)} in ${where(i)} stopped with an error (${duration(sinceH(i, c))} ago)`,
+  },
+  {
+    id: 'job-failed',
+    bucket: 'now',
+    when: (i, c) => i.kind === 'job' && i.session?.state === 'failed' && i.session.exitCode !== 130 && sinceH(i, c) <= 1,
+    reason: (i) => `\`${i.session!.command}\` failed (exit ${i.session!.exitCode ?? '?'}) after ${runtime(i)}`,
+  },
+  {
+    id: 'deploy-pipeline-failed',
+    bucket: 'now',
+    when: (i) => i.kind === 'deploy' && i.deploy?.pipeline?.status === 'failed',
+    reason: (i) => `Pipeline on ${i.deploy!.branch} failed after you merged ${shortRef(i)}`,
+  },
+  {
+    id: 'health-problem',
+    bucket: 'now',
+    when: (i) => i.kind === 'health' && i.health?.state === 'problem',
+    reason: (i) => `${i.health!.target} after your deploy: ${i.health!.headline}`,
+  },
+  {
+    id: 'deploy-unhealthy',
+    bucket: 'now',
+    when: (i) => i.kind === 'deploy' && !!i.deploy?.app && (BAD_HEALTH.includes(i.deploy.app.health) || BAD_PHASE.includes(i.deploy.app.phase ?? '')),
+    reason: (i) => {
+      const a = i.deploy!.app!;
+      return BAD_PHASE.includes(a.phase ?? '') ? `Sync of ${a.name} failed for your change` : `${a.name} is ${a.health} after your deploy`;
+    },
+  },
+  {
     id: 'my-ci-failed',
     bucket: 'now',
     when: (i) => i.kind === 'pipeline' && !!i.mine && i.status === 'failed',
@@ -60,7 +127,7 @@ export const DEFAULT_RULES: Rule[] = [
     id: 'blocking-someone',
     bucket: 'now',
     when: (i, c) => !!i.waiting && hoursSince(i.waiting.since, c.now) >= c.blockingHours,
-    reason: (i, c) => `${i.waiting!.who} has been waiting ${duration(hoursSince(i.waiting!.since, c.now))} for your ${i.waiting!.for}`,
+    reason: (i, c) => `${i.waiting!.who} has been waiting ${duration(hoursSince(i.waiting!.since, c.now))} for your ${i.waiting!.for}${mrSize(i)}`,
   },
   {
     id: 'urgent-assigned',
@@ -69,10 +136,49 @@ export const DEFAULT_RULES: Rule[] = [
     reason: (i) => `${i.priority} priority, assigned to you`,
   },
   {
+    id: 'agent-mr-review',
+    bucket: 'today',
+    when: (i) => i.kind === 'review' && !!i.mr?.agent && !i.mr.draft && i.mr.ci !== 'failed',
+    reason: (i) => `${i.mr!.agent} MR to review${mrSize(i)}`,
+  },
+  {
     id: 'waiting-on-me',
     bucket: 'today',
     when: (i) => !!i.waiting,
-    reason: (i, c) => `${i.waiting!.who} is waiting for your ${i.waiting!.for} (${duration(hoursSince(i.waiting!.since, c.now))})`,
+    reason: (i, c) => `${i.waiting!.who} is waiting for your ${i.waiting!.for} (${duration(hoursSince(i.waiting!.since, c.now))})${mrSize(i)}`,
+  },
+  {
+    id: 'agent-waiting',
+    bucket: 'today',
+    when: (i, c) => i.kind === 'agent' && (i.session?.state === 'waiting' || (i.session?.state === 'done' && sinceH(i, c) <= 2)),
+    reason: (i, c) =>
+      i.session!.state === 'done'
+        ? `${toolName(i.session!.tool)} finished in ${where(i)}, your turn (${duration(sinceH(i, c))} ago)`
+        : `${toolName(i.session!.tool)} in ${where(i)} is waiting for you (${duration(sinceH(i, c))})`,
+  },
+  {
+    id: 'job-interrupted',
+    bucket: 'digest',
+    when: (i) => i.kind === 'job' && i.session?.state === 'failed' && i.session.exitCode === 130,
+    reason: (i) => `\`${i.session!.command}\` was interrupted (Ctrl+C) after ${runtime(i)}`,
+  },
+  {
+    id: 'job-failed-earlier',
+    bucket: 'today',
+    when: (i) => i.kind === 'job' && i.session?.state === 'failed',
+    reason: (i, c) => `\`${i.session!.command}\` failed (exit ${i.session!.exitCode ?? '?'}) ${duration(sinceH(i, c))} ago`,
+  },
+  {
+    id: 'job-done',
+    bucket: 'digest',
+    when: (i) => i.kind === 'job' && i.session?.state === 'done',
+    reason: (i) => `\`${i.session!.command}\` finished in ${runtime(i)}`,
+  },
+  {
+    id: 'agent-idle',
+    bucket: 'digest',
+    when: (i) => i.kind === 'agent',
+    reason: (i, c) => `${toolName(i.session!.tool)} in ${where(i)} finished ${duration(sinceH(i, c))} ago`,
   },
   {
     id: 'my-mr-conflict',
@@ -87,10 +193,80 @@ export const DEFAULT_RULES: Rule[] = [
     reason: () => 'Approved and ready to merge',
   },
   {
+    id: 'my-agent-mr',
+    bucket: 'today',
+    when: (i) => i.kind === 'mr' && !!i.mine && !!i.mr?.agent && (i.mr.reviewers?.length ?? 0) === 0 && !i.mr.draft,
+    reason: (i) => `${i.mr!.agent} opened this for you: check it, then ask a reviewer${mrSize(i)}`,
+  },
+  {
+    id: 'my-mr-waiting-review',
+    bucket: 'today',
+    when: (i, c) =>
+      i.kind === 'mr' && !!i.mine && (i.mr?.reviewers?.length ?? 0) > 0 && ['not_approved', 'requested_changes', 'approvals_syncing'].includes(i.status ?? '') && hoursSince(i.createdAt, c.now) >= c.blockingHours,
+    reason: (i, c) => `Waiting ${duration(hoursSince(i.createdAt, c.now))} for review by ${i.mr!.reviewers!.join(', ')}`,
+  },
+  {
     id: 'my-mr-no-reviewer',
     bucket: 'today',
     when: (i, c) => i.kind === 'mr' && !!i.mine && i.status === 'no-reviewer' && hoursSince(i.createdAt, c.now) >= 24,
     reason: (i, c) => `Your MR has had no reviewer for ${duration(hoursSince(i.createdAt, c.now))}`,
+  },
+  {
+    id: 'deploy-stuck',
+    bucket: 'today',
+    when: (i, c) =>
+      i.kind === 'deploy' &&
+      c.deployTracking !== false &&
+      !i.deploy?.app &&
+      i.deploy?.pipeline?.status === 'success' &&
+      !!i.deploy.pipeline.finishedAt &&
+      -minutesUntil(i.deploy.pipeline.finishedAt, c.now) >= c.deployStuckMinutes,
+    reason: (i, c) => `Not deployed ${duration(-minutesUntil(i.deploy!.pipeline!.finishedAt!, c.now) / 60)} after the pipeline passed`,
+  },
+  {
+    id: 'health-unknown',
+    bucket: 'today',
+    when: (i) => i.kind === 'health' && i.health?.state === 'unknown',
+    reason: (i) => `Could not check ${i.health!.target} after your deploy: check needed`,
+  },
+  {
+    id: 'health-watching',
+    bucket: 'digest',
+    when: (i) => i.kind === 'health' && i.health?.state === 'watching',
+    reason: (i) => `Watching ${i.health!.target} after your deploy${i.health!.samples ? `: ${i.health!.headline}` : ''}`,
+  },
+  {
+    id: 'health-ok',
+    bucket: 'digest',
+    when: (i) => i.kind === 'health' && i.health?.state === 'ok',
+    reason: (i) => `${i.health!.target} healthy after your deploy: ${i.health!.headline}`,
+  },
+  {
+    id: 'deploy-healthy',
+    bucket: 'digest',
+    when: (i) => i.kind === 'deploy' && i.deploy?.app?.health === 'Healthy' && i.deploy.app.sync === 'Synced',
+    reason: (i) => `Deployed and healthy on ${i.deploy!.app!.name}`,
+  },
+  {
+    id: 'deploy-in-progress',
+    bucket: 'digest',
+    when: (i) => i.kind === 'deploy',
+    reason: (i, c) =>
+      i.deploy?.app
+        ? `Deploying to ${i.deploy.app.name} (${i.deploy.app.health})`
+        : !i.deploy?.pipeline
+          ? `Merged into ${i.deploy?.branch ?? 'target'}, no pipeline yet`
+          : i.deploy.pipeline.status === 'success'
+            ? c.deployTracking === false
+              ? `Pipeline passed on ${i.deploy.branch}`
+              : 'Pipeline passed, waiting for Argo CD'
+            : `Pipeline ${i.deploy.pipeline.status} on ${i.deploy.branch}`,
+  },
+  {
+    id: 'app-unhealthy',
+    bucket: 'digest',
+    when: (i) => i.kind === 'app' && !!i.app && (BAD_HEALTH.includes(i.app.health) || i.app.sync === 'OutOfSync'),
+    reason: (i) => `${i.app!.name} is ${i.app!.health}, ${i.app!.sync}`,
   },
   {
     id: 'meeting-today',

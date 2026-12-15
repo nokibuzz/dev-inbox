@@ -119,9 +119,12 @@ describe('all synthetic sources over MCP', () => {
     sources = await syntheticSources();
     const { items, stats } = await pollAll(sources, NOW);
     expect(stats.map((s) => [s.source, s.toolCalls, s.errors])).toEqual([
-      ['gitlab', 6, []],
+      // get_user, 6 parallel reads, one optional get_merge_request per open MR to review or mine (8),
+      // then one target-branch pipeline per recent merge (5).
+      ['gitlab', 20, []],
       ['jira', 3, []],
       ['calendar', 1, []],
+      ['argocd', 1, []],
     ]);
     expect(new Set(items.map((i) => i.id)).size).toBe(items.length);
   });
@@ -131,13 +134,28 @@ describe('all synthetic sources over MCP', () => {
     const t = triage((await pollAll(sources, NOW)).items, NOW);
     const nowRules = t.buckets.now.map((c) => `${c.verdict.ruleId}:${c.lead.ref}`);
     expect(nowRules).toEqual([
+      'deploy-pipeline-failed:acme/infra!21',
+      'deploy-unhealthy:acme/payments-api!18',
       'my-ci-failed:dev.user/pay-102-retry-kafka',
       'blocking-someone:acme/web-app!16',
       'blocking-someone:acme/payments-api!10',
       'urgent-assigned:PAY-108',
     ]);
     // The red pipeline, its MR, the build_failed to-do and the Jira ticket are one card.
-    expect(t.buckets.now[0]?.items.map((i) => i.item.source).sort()).toEqual(['gitlab', 'gitlab', 'gitlab', 'jira']);
+    const ci = t.buckets.now.find((c) => c.verdict.ruleId === 'my-ci-failed');
+    expect(ci?.items.map((i) => i.item.source).sort()).toEqual(['gitlab', 'gitlab', 'gitlab', 'jira']);
+    // Deploy follow-through: merge → Argo CD app, matched by the image tag, across two sources.
+    const degraded = t.buckets.now.find((c) => c.verdict.ruleId === 'deploy-unhealthy');
+    expect(degraded?.verdict.reason).toBe('payments-api-prod is Degraded after your deploy');
+    expect(degraded?.items.map((i) => i.item.source).sort()).toEqual(['argocd', 'gitlab']);
+    const rules = (b: 'today' | 'digest') => t.buckets[b].map((c) => c.verdict.ruleId);
+    expect(rules('today')).toContain('deploy-stuck');
+    expect(rules('digest')).toContain('deploy-healthy'); // the squash merge, found through squash_commit_sha
+    // Healthy apps that run none of my changes stay out; a drifted one goes to the digest.
+    expect(JSON.stringify(t.buckets)).not.toContain('auth-service-prod: Healthy');
+    expect(rules('digest')).toContain('app-unhealthy');
+    // Names are unified across tools: GitLab's marko.p and Jira's "Marko P" are one person.
+    expect(t.buckets.now.map((c) => c.verdict.reason)).toContain('Marko P has been waiting 26h for your review · 5 files · CI passed');
     // Red then green on the same branch stays quiet.
     expect(JSON.stringify(t.buckets)).not.toContain('Pipeline failed on dev.user/web-210');
     // Cancelled meetings are skipped; the design review links to the PAY-101 card.

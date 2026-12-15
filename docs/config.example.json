@@ -1,6 +1,18 @@
 {
   "pollSeconds": 120,
-  "rules": { "blockingHours": 24, "meetingSoonMinutes": 15 },
+  "people": [
+    {
+      "name": "Marko P",
+      "aliases": [
+        "marko.p",
+        "marko.p@example.com"
+      ]
+    }
+  ],
+  "rules": {
+    "blockingHours": 24,
+    "meetingSoonMinutes": 15
+  },
   "sources": [
     {
       "id": "gitlab",
@@ -8,7 +20,9 @@
       "server": {
         "transport": "http",
         "url": "https://gitlab.com/api/v4/mcp",
-        "headers": { "Authorization": "Bearer ${GITLAB_MCP_TOKEN}" }
+        "headers": {
+          "Authorization": "Bearer ${GITLAB_TOKEN}"
+        }
       }
     },
     {
@@ -17,40 +31,175 @@
       "server": {
         "transport": "http",
         "url": "https://mcp.atlassian.com/v2/mcp",
-        "headers": { "Authorization": "Basic ${ATLASSIAN_BASIC_AUTH}" }
+        "headers": {
+          "Authorization": "Basic ${ATLASSIAN_AUTH}"
+        }
       },
       "options": {
         "cloudId": "${ATLASSIAN_CLOUD_ID}",
         "siteUrl": "https://your-site.atlassian.net",
-        "approvalStatuses": ["Awaiting Approval"]
+        "approvalStatuses": [
+          "Awaiting Approval"
+        ]
       }
     },
     {
       "id": "argocd",
-      "type": "declarative",
-      "enabled": false,
+      "type": "argocd",
       "server": {
         "transport": "stdio",
         "command": "npx",
-        "args": ["argocd-mcp@latest", "stdio"],
-        "env": { "ARGOCD_BASE_URL": "${ARGOCD_BASE_URL}", "ARGOCD_API_TOKEN": "${ARGOCD_API_TOKEN}", "MCP_READ_ONLY": "true" }
+        "args": [
+          "argocd-mcp@0.9.0",
+          "stdio"
+        ],
+        "env": {
+          "ARGOCD_BASE_URL": "${ARGOCD_BASE_URL}",
+          "ARGOCD_API_TOKEN": "${ARGOCD_TOKEN}",
+          "MCP_READ_ONLY": "true"
+        }
+      },
+      "options": {
+        "uiUrl": "${ARGOCD_BASE_URL}",
+        "search": "-prod"
+      }
+    },
+    {
+      "id": "calendar",
+      "type": "declarative",
+      "server": {
+        "transport": "http",
+        "url": "https://calendarmcp.googleapis.com/mcp/v1",
+        "oauth": {
+          "clientId": "YOUR_CLIENT_ID.apps.googleusercontent.com",
+          "clientSecret": "${GOOGLE_CLIENT_SECRET}",
+          "scopes": [
+            "https://www.googleapis.com/auth/calendar.events.readonly",
+            "https://www.googleapis.com/auth/calendar.calendarlist.readonly"
+          ],
+          "authParams": {
+            "access_type": "offline",
+            "prompt": "consent"
+          }
+        }
       },
       "options": {
         "calls": [
           {
-            "tool": "list_applications",
-            "items": "items",
-            "kind": "other",
-            "map": {
-              "id": "{metadata.name}",
-              "title": "Argo CD: {metadata.name} is {status.health.status}, {status.sync.status}",
-              "createdAt": "{status.reconciledAt}",
-              "status": "{status.health.status}"
+            "tool": "list_events",
+            "args": {
+              "calendarId": "primary",
+              "startTime": "{todayStartLocal}",
+              "endTime": "{todayEndLocal}",
+              "orderBy": "startTime"
             },
-            "skipStatus": ["Healthy"]
+            "items": "events",
+            "kind": "meeting",
+            "map": {
+              "id": "{id}",
+              "title": "{summary}",
+              "url": "{htmlLink}",
+              "createdAt": "{start.dateTime}",
+              "status": "{status}",
+              "meeting": {
+                "start": "{start.dateTime}",
+                "end": "{end.dateTime}",
+                "attendees": "{attendees[].email}",
+                "agenda": "{description}"
+              }
+            },
+            "skipStatus": [
+              "cancelled"
+            ]
           }
         ]
       }
     }
-  ]
+  ],
+  "features": {
+    "oauth": true
+  },
+  "theme": "default",
+  "keys": {
+    "G": "action:Grafana"
+  },
+  "actions": [
+    {
+      "name": "Grafana",
+      "run": [
+        "open",
+        "https://grafana.example.com/d/apps?var-app={project}"
+      ],
+      "when": "kind:deploy"
+    }
+  ],
+  "alerts": {
+    "desktop": true,
+    "brief": {
+      "morning": "09:00",
+      "evening": "17:30"
+    }
+  },
+  "health": {
+    "windowMinutes": 15,
+    "servers": {
+      "grafana": {
+        "transport": "stdio",
+        "command": "mcp-grafana",
+        "args": [
+          "--disable-write",
+          "--enabled-tools",
+          "datasource,prometheus,loki"
+        ],
+        "env": {
+          "GRAFANA_URL": "https://grafana.example.com",
+          "GRAFANA_SERVICE_ACCOUNT_TOKEN": "${GRAFANA_SERVICE_ACCOUNT_TOKEN}"
+        }
+      },
+      "sentry": {
+        "transport": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "@sentry/mcp-server@4.8.0"
+        ],
+        "env": {
+          "SENTRY_AUTH_TOKEN": "${SENTRY_AUTH_TOKEN}",
+          "MCP_SKILLS": "inspect"
+        }
+      }
+    },
+    "services": [
+      {
+        "name": "payments-api",
+        "match": "payments-api",
+        "prometheus": {
+          "datasourceUid": "prom",
+          "errorRate": "(sum(rate(http_server_requests_seconds_count{application=\"payments-api\",status=~\"5..\"}[5m])) or vector(0)) / sum(rate(http_server_requests_seconds_count{application=\"payments-api\"}[5m]))",
+          "latency": "histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{application=\"payments-api\"}[5m])))",
+          "units": {
+            "errorRate": "ratio",
+            "latency": "seconds"
+          }
+        },
+        "loki": {
+          "datasourceUid": "loki",
+          "query": "{app=\"payments-api\"} |~ \"(?i)(error|exception)\""
+        },
+        "sentry": {
+          "organizationSlug": "acme",
+          "projectSlug": "payments-api"
+        },
+        "http": {
+          "url": "https://payments.example.com/actuator/health"
+        }
+      }
+    ]
+  },
+  "ai": {
+    "models": {
+      "explain": "claude-haiku-5-5",
+      "health": "claude-opus-5-5"
+    }
+  }
 }

@@ -1,3 +1,4 @@
+import { createArgocdAdapter } from './argocd.js';
 import { createDeclarativeAdapter } from './declarative.js';
 import { createGitlabAdapter } from './gitlab.js';
 import { createJiraAdapter } from './jira.js';
@@ -10,6 +11,7 @@ import type { SourceAdapter, SourceConfig } from './types.js';
 const FACTORIES: Record<string, (config: SourceConfig) => SourceAdapter> = {
   gitlab: createGitlabAdapter,
   jira: createJiraAdapter,
+  argocd: createArgocdAdapter,
   declarative: createDeclarativeAdapter,
 };
 

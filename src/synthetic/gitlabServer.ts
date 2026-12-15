@@ -36,10 +36,11 @@ export function createSyntheticGitlabServer(opts: SyntheticOptions): McpServer {
       inputSchema: {
         scope: z.enum(['created_by_me', 'assigned_to_me', 'review_requested']).optional(),
         state: z.enum(['opened', 'merged', 'all']).optional(),
+        updated_after: z.string().optional(),
       },
       annotations: readOnly,
     },
-    async ({ scope, state }) => {
+    async ({ scope, state, updated_after }) => {
       const me = data.me.username;
       const inScope = (mr: (typeof data.mergeRequests)[number]) => {
         if (scope === 'created_by_me') return mr.author.username === me;
@@ -47,27 +48,57 @@ export function createSyntheticGitlabServer(opts: SyntheticOptions): McpServer {
         if (scope === 'review_requested') return mr.reviewers.some((u) => u.username === me);
         return true;
       };
-      return json(data.mergeRequests.filter((mr) => inScope(mr) && (!state || state === 'all' || mr.state === state)));
+      const after = updated_after ? new Date(updated_after).toISOString() : undefined;
+      return json(
+        data.mergeRequests.filter(
+          (mr) => inScope(mr) && (!state || state === 'all' || mr.state === state) && (!after || mr.updated_at >= after),
+        ),
+      );
     },
   );
 
   server.registerTool(
     'list_pipelines',
     {
-      description: 'List pipelines. Filter by user, status or ref.',
+      description: 'List pipelines. Filter by project, user, status, ref or commit SHA.',
       inputSchema: {
+        project_id: z.union([z.number(), z.string()]).optional(),
         username: z.string().optional(),
         status: z.enum(['success', 'failed', 'running']).optional(),
         ref: z.string().optional(),
+        sha: z.string().optional(),
       },
       annotations: readOnly,
     },
-    async ({ username, status, ref }) =>
+    async ({ project_id, username, status, ref, sha }) =>
       json(
         data.pipelines.filter(
-          (p) => (!username || p.user.username === username) && (!status || p.status === status) && (!ref || p.ref === ref),
+          (p) =>
+            (project_id === undefined || String(p.project_id) === String(project_id)) &&
+            (!username || p.user.username === username) &&
+            (!status || p.status === status) &&
+            (!ref || p.ref === ref) &&
+            (!sha || p.sha === sha),
         ),
       ),
+  );
+
+  server.registerTool(
+    'get_merge_request',
+    {
+      description: 'Get one merge request with its size (changes_count) and head pipeline.',
+      inputSchema: { project_id: z.union([z.number(), z.string()]), merge_request_iid: z.number() },
+      annotations: readOnly,
+    },
+    async ({ project_id, merge_request_iid }) => {
+      const mr = data.mergeRequests.find((m) => String(m.project_id) === String(project_id) && m.iid === merge_request_iid);
+      if (!mr) return { content: [{ type: 'text' as const, text: '404 Merge Request Not Found' }], isError: true };
+      // Deterministic sizes: a few small MRs, one big one.
+      const files = [3, 12, 5, 2, 41, 7, 1, 9][mr.iid % 8]!;
+      const pipeline = data.pipelines.find((p) => p.sha === mr.sha);
+      const ci = pipeline?.status ?? (mr.detailed_merge_status === 'ci_must_pass' ? 'failed' : 'success');
+      return json({ ...mr, changes_count: String(files), head_pipeline: { status: ci } });
+    },
   );
 
   server.registerTool(

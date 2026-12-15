@@ -6,6 +6,7 @@ import { connect } from '../src/mcp/connect.js';
 import { createAdapter } from '../src/sources/registry.js';
 import type { ConnectedSource } from '../src/sources/runner.js';
 import type { SourceConfig } from '../src/sources/types.js';
+import { createSyntheticArgocdServer } from '../src/synthetic/argocdServer.js';
 import { createSyntheticCalendarServer } from '../src/synthetic/calendarServer.js';
 import { createSyntheticGitlabServer } from '../src/synthetic/gitlabServer.js';
 import { createSyntheticJiraServer } from '../src/synthetic/jiraServer.js';
@@ -24,6 +25,7 @@ export async function syntheticSources(now = NOW): Promise<ConnectedSource[]> {
     inMemorySource({ id: 'gitlab', type: 'gitlab' }, createSyntheticGitlabServer({ seed: 42, now })),
     inMemorySource({ id: 'jira', type: 'jira' }, createSyntheticJiraServer({ now })),
     inMemorySource({ id: 'calendar', type: 'declarative', options: { calls: GOOGLE_CALENDAR_CALLS } }, createSyntheticCalendarServer({ now })),
+    inMemorySource({ id: 'argocd', type: 'argocd' }, createSyntheticArgocdServer({ now })),
   ]);
 }
 
