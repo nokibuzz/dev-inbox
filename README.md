@@ -65,7 +65,8 @@ same view every run).
 ## Set it up for real
 
 ```bash
-node dist/cli.js wizard    # step by step: sources, tokens, agent hooks (also /wizard inside the inbox)
+node dist/cli.js wizard    # step by step: Jira, GitLab, Teams/Outlook, alerts, agent hooks (also /wizard inside the inbox)
+node dist/cli.js wizard --profile team.viperterm-profile.json   # with your team's defaults (hosts, boards, groups)
 node dist/cli.js doctor    # what works (✓), what to fix (✗), what is off (–), not tested (? with --offline)
 node dist/cli.js doctor --copy   # the same, redacted (no hosts, e-mails, tokens, home path), for a bug report
 node dist/cli.js           # the inbox
@@ -84,6 +85,17 @@ writes:
 The wizard changes `~/.claude/settings.json` (hooks, status line) and `~/.codex/hooks.json` (Codex hooks; approve
 them once with `/hooks` in Codex) only after you say yes, and it makes a backup first.
 
+**Test right away.** After you type a Jira or GitLab token, the wizard runs the real read-only poll once and shows
+what it verified: the account, each board or group, and how many items came back. If the test fails, you get the
+reason (login rejected, board not found, rate limit, a sign-in page instead of the API) and three choices: try
+another token, keep the source off, or save it anyway. A Jira token rejected by the site is tried once more on the
+Atlassian API gateway, so classic and scoped tokens both work without a question.
+
+**Team defaults.** `--profile <file>` reads the `inbox` section of a ViperTerm team profile: Jira site and board
+ids, GitLab URL and groups, Microsoft tenant and app id. Press Enter to accept each default. Profiles never carry
+tokens: a profile with a token field is refused. In ViperTerm, **Setup** in the Inbox panel passes the active
+profile for you.
+
 **Running it again** is safe. For each source you set up before it asks: **keep**, **reconfigure** or **turn off**
 (turned off shows as `–` in doctor, not `✗`). Leave a token empty and it offers to **set that source up later**: the
 source is saved but stays off until you add the token.
@@ -98,8 +110,8 @@ Dev Inbox doctor
   ✓ node             v22.23.2
   ✓ config           ~/.dev-inbox/config.json
   ✓ oauth            on (default) · off: dev-inbox feature oauth off
-  ✓ gitlab           connected · 4/4 tools · 260 ms
-  ✗ jira             ATLASSIAN_AUTH not set · assigned tickets and approvals off
+  ✓ gitlab           REST · signed in as dev · my MRs: 2 · assigned: 1 · review requests: 3 · 6 items · 410 ms
+  ✗ jira             REST · failed (1/1 calls): HTTP 401 Unauthorized (/rest/api/3/myself) → login rejected: Atlassian e-mail or API token wrong, expired or revoked
   – google-calendar  not set up · meeting strip and meeting prep off
   ✓ claude hooks     agent status on
   – codex notify     not installed · Codex status off
@@ -223,7 +235,14 @@ Dev Inbox records while the inbox, the daemon or `poll` runs. It does not invent
 - **Each alert goes out once,** even with the inbox and the daemon both running. More than three at once become
   one summary.
 - **Menu bar:** `dev-inbox setup xbar` for xbar or SwiftBar (`status --xbar`).
-- `dev-inbox alert test` sends a test desktop alert. Alerts from demo data are labeled `[SYNTHETIC]`.
+- **Teams:** the same alerts can go to a Teams channel or chat through a **Teams Workflows webhook** (channel ⋯ →
+  Workflows → "Post to a channel when a webhook request is received"). The wizard asks for the URL (hidden; stored in
+  `secrets.env` as `TEAMS_WEBHOOK_URL`) and can send a test card. Each alert is sent at most once: a send with no
+  answer is not repeated, so the channel never gets duplicates. Doctor separates *accepted by Teams Workflows*
+  (HTTP 202) from *delivered*: Workflows does not report delivery, so check the channel after the test. Demo data
+  never goes to Teams.
+- `dev-inbox alert test` sends a test alert to the desktop and, when set up, to Teams. Alerts from demo data are
+  labeled `[SYNTHETIC]`.
 
 ### Optional: Claude explains (off by default)
 
@@ -311,14 +330,17 @@ is in `DEV_INBOX_*` environment variables.
 
 | Source | How | Status |
 |---|---|---|
-| GitLab | Official GitLab MCP server (`/api/v4/mcp`), personal access token | Built, **not tested on a real server** |
-| Jira | Atlassian Rovo MCP server, API token (your admin must allow it) | Built, **not tested on a real server** |
+| GitLab (REST, default) | GitLab REST API, personal access token (`read_api`). My MRs, assigned, waiting for my review (reviewer assignment plus approvals), CI, deploy follow-through | Built, tested against a fake GitLab server; **not tested on a real server yet** |
+| Jira (REST, default) | Jira Cloud REST API, personal API token (classic or scoped). Assigned to me, approvals, and your boards (board filter, open sprint, columns) | Built, tested against a fake Jira server; **not tested on a real site yet** |
+| Teams, Outlook | Microsoft Graph, delegated read-only scopes, device code sign-in. Teams mentions and 1:1 messages, unread mail, today's meetings. Needs an app registration by your admin: [docs/microsoft.md](docs/microsoft.md) | Built, tested against a fake Graph server; **not tested with a real tenant yet** |
+| Teams alerts | Teams Workflows webhook (outbound only) | Built, tested against a fake endpoint; **not tested with a real flow yet** |
+| GitLab (MCP) | Official GitLab MCP server (`/api/v4/mcp`), personal access token | Older option, still supported. The wizard offers to switch to REST |
+| Jira (MCP) | Atlassian Rovo MCP server, API token (your admin must allow it) | Older option, still supported. The wizard offers "Switch to Jira REST" |
 | Argo CD | `argocd-mcp` (read-only mode), API token | Built, **not tested on a real server** |
 | Google Calendar | Official Calendar MCP server, OAuth (your own Google Cloud client, read-only scopes) | Built, tested against a fake OAuth server only |
 | GitHub | Official GitHub MCP server, notifications only | Experimental |
 | Claude Code | `claude agents --json` (no setup) plus optional hooks, local | Working (session list tested on 2.1.346) |
 | Codex | Hooks (`~/.codex/hooks.json`, trust once with `/hooks`), or the older `notify` | Hooks mapped from the docs, **not tested live** |
-| Outlook, Teams | OAuth is ready; needs a Microsoft MCP server (maybe an M365 Copilot licence) | Not available yet |
 | Grafana (Prometheus, Loki) | `mcp-grafana` 2.7.0, read-only (`--disable-write`), service account token | Tool names checked against the binary, **not tested with a real Grafana** |
 | Sentry | `@sentry/mcp-server` 4.8.0 (`search_issues`, skill `inspect`), auth token or `sentry auth login` | Tool schema checked, **not tested with a real account** |
 | Codex Cloud | `codex cloud` is experimental, no stable task status | Planned |
@@ -391,7 +413,9 @@ agent hooks ─┘    config)    model)    keys)       └─ DIGEST         "De
                                          └─► rules: first match wins, every verdict has a reason
 ```
 
-- **Dev Inbox is an MCP host.** It uses the vendors' official MCP servers instead of writing its own connectors.
+- **Dev Inbox is an MCP host, with a REST transport.** It uses MCP servers where they work, and direct read-only
+  REST (Jira, GitLab, Microsoft Graph) where an MCP server needs admin settings or licences a developer does not
+  have. Both share one poll loop, doctor and event stream ([ADR 0009](docs/adr/0009-rest-sources-teams-and-microsoft-graph.md)).
 - **Adapters decide every tool call in code** and run them in parallel. No model pages through a source.
   One poll of the demo is 25 tool calls across four sources (MR size and CI are optional calls: a server
   without them still gives complete cards).
@@ -457,7 +481,9 @@ the synthetic data.
 - ✅ Model tiers behind a flag (off): explain a card (Haiku), a cause for health problems (Opus); paired eval
   ([evals/health-advice](evals/health-advice/REPORT.md): advice names the cause in 4/5 synthetic problems
   with rules only, 5/5 with Opus 5.5, $0.019 per correct answer)
-- Next: test against real GitLab, Jira, Argo CD, Google Calendar, Grafana and Sentry
+- ✅ Jira and GitLab over REST (personal tokens, boards, review state from approvals), Teams alerts (Workflows
+  webhook), Teams and Outlook through Microsoft Graph, team defaults from a ViperTerm profile
+- Next: test against real Jira, GitLab, Microsoft 365, Argo CD, Google Calendar, Grafana and Sentry
 - Learned suggestions from what you mark done or snooze; plain-language rules
 - GIF, `npx` release
 - Later, as its own project: a terminal app with the inbox and agent status built in

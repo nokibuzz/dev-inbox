@@ -40,6 +40,8 @@ export interface InboxItem {
   priority?: string;
   /** Human-readable ref: `acme/payments-api!12`, `PAY-101`, a branch. */
   ref?: string;
+  /** Why this item is here, as short role labels: author, assignee, reviewer, board, assigned, mail, chat. */
+  labels?: string[];
   /** Correlation keys: `issue:PAY-101`, `mr:acme/x!12`, `branch:acme/x@feature`. Items sharing a key form one card. */
   keys: string[];
   meeting?: { start: string; end: string; attendees: string[]; agenda?: string };

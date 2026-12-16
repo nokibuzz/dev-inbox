@@ -137,7 +137,16 @@ export async function loadConfig(path?: string, opts: { demo?: boolean } = {}): 
 /** Alert settings; the older `notifications: false` still turns desktop alerts off. */
 export function alertsOf(config: AppConfig): AlertsConfig {
   const alerts = config.alerts ?? {};
-  return { ...alerts, desktop: config.notifications === false ? false : (alerts.desktop ?? true), synthetic: config.synthetic || undefined };
+  let teams = alerts.teams;
+  if (teams?.webhook) {
+    try {
+      teams = { ...teams, webhook: expandEnv(teams.webhook) as string };
+    } catch {
+      // TEAMS_WEBHOOK_URL not set: Teams alerts are off; doctor says why.
+      teams = { ...teams, webhook: undefined };
+    }
+  }
+  return { ...alerts, teams, desktop: config.notifications === false ? false : (alerts.desktop ?? true), synthetic: config.synthetic || undefined };
 }
 
 /**
@@ -187,10 +196,11 @@ async function fromFile(file: string, base: AppConfig): Promise<AppConfig> {
     }
     // Placeholders are expanded only for enabled sources, so a disabled one needs no secrets.
     const oauth = s.server.transport === 'http' && s.server.oauth;
+    const microsoft = s.server.transport === 'rest' && s.server.microsoft;
     const missing = missingEnv(s);
     if (oauth && !featureOn('oauth', parsed.features)) disabled.push({ id: s.id, reason: `OAuth feature off (features.oauth or ${featureEnv('oauth')})` });
     else if (missing.length) disabled.push({ id: s.id, reason: `${missing.join(', ')} not set` });
-    else if (oauth && !hasTokens(s.id)) disabled.push({ id: s.id, reason: `not signed in: run dev-inbox login ${s.id}` });
+    else if ((oauth || microsoft) && !hasTokens(s.id)) disabled.push({ id: s.id, reason: `not signed in: run dev-inbox login ${s.id}` });
     else sources.push(expandEnv(s) as SourceConfig);
   }
   // Real sources: nothing synthetic carries over (the demo health servers would answer for real deploys).

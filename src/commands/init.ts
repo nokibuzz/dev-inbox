@@ -20,19 +20,22 @@ import {
   type HookSettings,
 } from '../local/install.js';
 import { featureOn } from '../features.js';
-import { argocdSource, githubSource, gitlabSource, googleCalendarSource, INTEGRATIONS, jiraSource } from '../sources/catalog.js';
+import { argocdSource, githubSource, googleCalendarSource, INTEGRATIONS } from '../sources/catalog.js';
 import type { SourceConfig } from '../sources/types.js';
 import { writeSecrets } from '../secrets.js';
 import { formatDoctor, runDoctor } from './doctor.js';
 import { selfCommand, splitCmd } from './setup.js';
 import type { AlertsConfig } from '../alerts.js';
 import { healthStep } from './initHealth.js';
+import { gitlabRestStep, jiraRestStep, microsoftStep, readInboxDefaults, teamsAlertStep, type InboxDefaults } from './initRest.js';
 import { launchdPath, launchdPlist, startCommands, systemdPath, systemdUnit } from '../local/service.js';
 
 /**
  * `dev-inbox wizard` (alias `init`): a step-by-step setup. It asks which tools you use, asks for tokens (hidden input),
  * and writes ~/.dev-inbox/config.json plus ~/.dev-inbox/secrets.env (mode 0600).
  * Agent settings (~/.claude, ~/.codex) change only after an explicit yes, with a backup first.
+ * `--profile <file>`: team defaults (GitLab URL and groups, Jira site and boards, Microsoft tenant) from a
+ * ViperTerm team profile's `inbox` section. Tokens are typed here only.
  * Read-only: every source it sets up only reads.
  */
 const bold = (s: string) => (stdout.isTTY ? `\x1b[1m${s}\x1b[0m` : s);
@@ -126,17 +129,6 @@ async function tokenLater(p: Prompt, sources: Map<string, SourceConfig>, id: str
   } else console.log(dim(`  ${label} stays on without a token: doctor shows "${envName} not set" until you add it.`));
 }
 
-/** Atlassian publishes the cloud id of a site at /_edge/tenant_info (no auth). */
-async function fetchCloudId(siteUrl: string): Promise<string | undefined> {
-  try {
-    const res = await fetch(new URL('/_edge/tenant_info', siteUrl), { signal: AbortSignal.timeout(8000) });
-    const body = (await res.json()) as { cloudId?: string };
-    return body.cloudId;
-  } catch {
-    return undefined;
-  }
-}
-
 /** Steps in the wizard; each can be skipped with Enter. */
 const STEPS = 7;
 
@@ -158,6 +150,18 @@ export async function initCommand(args: string[] = []): Promise<number> {
   const sources = new Map<string, SourceConfig>((existing?.sources ?? []).map((s) => [s.id, s]));
   const secrets: Record<string, string> = {};
   const notes: string[] = [];
+  // Team defaults (hosts, boards, groups) from a ViperTerm profile. Never tokens.
+  const profileFile = args[args.indexOf('--profile') + 1];
+  let defaults: InboxDefaults = {};
+  if (args.includes('--profile') && profileFile) {
+    const d = readInboxDefaults(profileFile);
+    if ('error' in d) {
+      console.error(d.error);
+      rl.close();
+      return 2;
+    }
+    defaults = d;
+  }
   const signIn: string[] = [];
   /** Settings beside sources that this run changes (alerts, health checks). */
   const extra: Partial<AppConfig> = {};
@@ -167,6 +171,8 @@ export async function initCommand(args: string[] = []): Promise<number> {
   try {
     console.log(`\n${bold('Dev Inbox setup')}`);
     console.log(`Writes ${configPath().replace(homedir(), '~')} and secrets.env (mode 600). Every source is read-only.`);
+    if (defaults.profile || defaults.jira || defaults.gitlab || defaults.microsoft)
+      console.log(dim(`Team defaults from ${defaults.profile ? `profile "${defaults.profile}"` : 'the profile'}: ${[defaults.gitlab && 'GitLab', defaults.jira && 'Jira', defaults.microsoft && 'Microsoft 365'].filter(Boolean).join(', ') || 'none for Dev Inbox'}. Press Enter to accept a default.`));
     console.log(existing ? 'A config exists. For each source you set up before: keep it, reconfigure it, or turn it off.\n' : 'Skip any step with Enter. Run this again any time: dev-inbox wizard, or /wizard in the inbox.\n');
 
     // 1. Code hosting
@@ -176,13 +182,12 @@ export async function initCommand(args: string[] = []): Promise<number> {
     const offer = [glState === 'new' ? 'GitLab' : '', ghState === 'new' ? 'GitHub (experimental)' : ''].filter(Boolean);
     const picked = offer.length ? (await p.choose('Which do you use?', offer)).map((i) => offer[i]) : [];
     const code = [glState === 'reconfigure' || picked.includes('GitLab') ? 0 : -1, ghState === 'reconfigure' || picked.includes('GitHub (experimental)') ? 1 : -1];
+    // An MCP-based GitLab source from an earlier version: offer the REST one (no MCP server needed).
+    if (glState === 'keep' && sources.get('gitlab')?.type === 'gitlab' && (await p.yes('  Switch GitLab to direct REST (recommended: no MCP server, review state from approvals)?', true))) code[0] = 0;
     if (code.includes(0)) {
-      const url = await p.ask('GitLab URL', 'https://gitlab.com');
-      console.log(dim(`  Create a token: ${url.replace(/\/+$/, '')}/-/user_settings/personal_access_tokens  scope: read_api`));
-      const token = await p.secret('GitLab token');
-      if (token) secrets.GITLAB_TOKEN = token;
-      sources.set('gitlab', gitlabSource(url));
-      await tokenLater(p, sources, 'gitlab', 'GitLab', Boolean(token), 'GITLAB_TOKEN');
+      const s = await gitlabRestStep(p, defaults.gitlab, sources.get('gitlab'), secrets, (t) => console.log(t), dim);
+      if (s) sources.set('gitlab', s);
+      if (s?.enabled === false) console.log(dim('  GitLab saved, turned off. On again: dev-inbox wizard, or dev-inbox source gitlab on'));
     }
     if (code.includes(1)) {
       console.log(dim('  Create a fine-grained token: https://github.com/settings/personal-access-tokens  access: notifications, pull requests (read)'));
@@ -196,19 +201,15 @@ export async function initCommand(args: string[] = []): Promise<number> {
     // 2. Issues
     console.log(`\n${bold(`2/${STEPS} Tickets`)}`);
     const jiraState = await existingStep(p, sources, 'jira', 'Jira');
-    if (jiraState === 'reconfigure' || (jiraState === 'new' && (await p.yes('Do you use Jira (Atlassian cloud)?', false)))) {
-      let site = await p.ask('Jira site', 'your-company.atlassian.net');
-      if (!/^https?:\/\//.test(site)) site = `https://${site}`;
-      const cloudId = (await fetchCloudId(site)) ?? (await p.ask('Cloud id (not found automatically)'));
-      if (cloudId) console.log(dim(`  cloud id: ${cloudId}`));
-      const email = await p.ask('Your Atlassian email');
-      console.log(dim('  Create an API token: https://id.atlassian.com/manage-profile/security/api-tokens'));
-      console.log(dim('  Your org admin must allow API token auth for the Rovo MCP server, or doctor shows 401.'));
-      const token = await p.secret('Atlassian API token');
-      if (email && token) secrets.ATLASSIAN_AUTH = Buffer.from(`${email}:${token}`).toString('base64');
-      const statuses = await p.ask('Status that means "waiting for my approval"', 'Awaiting Approval');
-      sources.set('jira', jiraSource({ siteUrl: site, cloudId, approvalStatuses: statuses.split(',').map((s) => s.trim()).filter(Boolean) }));
-      await tokenLater(p, sources, 'jira', 'Jira', Boolean(email && token), 'ATLASSIAN_AUTH');
+    // Rovo MCP needs an admin setting for API tokens and often fails with 401 or missing tools: offer REST.
+    const rovo = jiraState === 'keep' && sources.get('jira')?.type === 'jira';
+    const toRest = rovo && (await p.yes('  Switch to Jira REST (personal API token, no Rovo MCP)? The old source stays until the test passes.', true));
+    if (toRest || jiraState === 'reconfigure' || (jiraState === 'new' && (await p.yes('Do you use Jira (Atlassian cloud)?', Boolean(defaults.jira))))) {
+      const old = sources.get('jira');
+      const s = await jiraRestStep(p, defaults.jira, old, secrets, (t) => console.log(t), dim);
+      if (s && (s.enabled !== false || !toRest)) sources.set('jira', s);
+      else if (toRest) console.log(dim('  Kept the old Jira source. Try again: dev-inbox wizard'));
+      if (s?.enabled === false && !toRest) console.log(dim('  Jira saved, turned off. On again: dev-inbox wizard, or dev-inbox source jira on'));
     }
 
     // 3. Deploys
@@ -241,6 +242,15 @@ export async function initCommand(args: string[] = []): Promise<number> {
         sources.set('calendar', googleCalendarSource(clientId));
         if (await p.yes('Sign in now? (opens your browser)', true)) signIn.push('calendar');
         else notes.push('Sign in later: dev-inbox login calendar');
+      }
+    }
+    const msState = await existingStep(p, sources, 'microsoft', 'Teams and Outlook');
+    if (msState === 'reconfigure' || (msState === 'new' && (await p.yes('Do you use Microsoft Teams or Outlook (work account)?', Boolean(defaults.microsoft))))) {
+      const r = await microsoftStep(p, defaults.microsoft, sources.get('microsoft'), (t) => console.log(t), dim);
+      if (r) {
+        sources.set('microsoft', r.source);
+        if (r.signIn) signIn.push('microsoft');
+        else notes.push('Sign in to Microsoft later: dev-inbox login microsoft');
       }
     }
     for (const i of INTEGRATIONS.filter((x) => x.unavailable)) console.log(`  – ${i.label}: ${dim(i.unavailable!)}`);
@@ -336,6 +346,9 @@ export async function initCommand(args: string[] = []): Promise<number> {
         console.log(`  ${dim('Sent by the background service (next question). Read them any time: dev-inbox brief, dev-inbox standup.')}`);
       } else alerts.brief = undefined;
     }
+    const teams = await teamsAlertStep(p, Boolean(alerts.teams?.webhook), secrets, (t) => console.log(t), dim);
+    if (teams === 'off') alerts.teams = { ...alerts.teams, enabled: false };
+    else if (teams && teams !== 'keep') alerts.teams = { webhook: teams.webhook };
     extra.alerts = alerts;
 
     // 7. Post-deploy health

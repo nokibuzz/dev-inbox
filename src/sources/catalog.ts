@@ -1,6 +1,7 @@
 import { GOOGLE_CALENDAR_CALLS } from '../config.js';
 import type { DeclarativeCall } from './declarative.js';
 import type { SourceConfig } from './types.js';
+import { GRAPH_SCOPES } from '../rest/microsoft.js';
 
 /**
  * What Dev Inbox can connect to, what each one gives you, and what you lose without it.
@@ -44,8 +45,8 @@ export const INTEGRATIONS: Integration[] = [
     id: 'gitlab',
     label: 'GitLab',
     feature: 'reviews, your MRs, CI and deploy follow-through',
-    matches: (s) => s.type === 'gitlab',
-    tools: () => ['get_user', 'list_todos', 'list_merge_requests', 'list_pipelines'],
+    matches: (s) => s.type === 'gitlab' || s.type === 'gitlab-rest',
+    tools: (s) => (s.type === 'gitlab-rest' ? [] : ['get_user', 'list_todos', 'list_merge_requests', 'list_pipelines']),
   },
   {
     id: 'github',
@@ -57,9 +58,9 @@ export const INTEGRATIONS: Integration[] = [
   {
     id: 'jira',
     label: 'Jira',
-    feature: 'assigned tickets and approvals',
-    matches: (s) => s.type === 'jira',
-    tools: () => ['searchJiraIssuesUsingJql'],
+    feature: 'assigned tickets, approvals and your board',
+    matches: (s) => s.type === 'jira' || s.type === 'jira-rest',
+    tools: (s) => (s.type === 'jira-rest' ? [] : ['searchJiraIssuesUsingJql']),
   },
   {
     id: 'argocd',
@@ -77,18 +78,12 @@ export const INTEGRATIONS: Integration[] = [
     tools: (s) => ((s.options?.calls ?? []) as DeclarativeCall[]).map((c) => c.tool),
   },
   {
-    id: 'outlook',
-    label: 'Outlook calendar',
-    feature: 'meeting strip from Outlook',
-    matches: (s) => s.type === 'declarative' && /outlook/i.test(s.id),
-    unavailable: 'OAuth works; still needs a Microsoft MCP server (maybe an M365 Copilot licence)',
-  },
-  {
-    id: 'teams',
-    label: 'Teams',
-    feature: 'Teams mentions and chats',
-    matches: (s) => s.type === 'declarative' && /teams/i.test(s.id),
-    unavailable: 'OAuth works; still needs a Microsoft MCP server (maybe an M365 Copilot licence)',
+    id: 'microsoft',
+    label: 'Teams and Outlook',
+    feature: 'Teams mentions, unread Outlook mail and Outlook meetings',
+    matches: (s) => s.type === 'graph',
+    matchesId: (id) => id === 'microsoft' || /teams|outlook|graph/i.test(id),
+    tools: () => [],
   },
   {
     id: 'codex-cloud',
@@ -103,6 +98,33 @@ export const gitlabSource = (baseUrl: string): SourceConfig => ({
   id: 'gitlab',
   type: 'gitlab',
   server: { transport: 'http', url: `${baseUrl.replace(/\/+$/, '')}/api/v4/mcp`, headers: { Authorization: 'Bearer ${GITLAB_TOKEN}' } },
+});
+
+/** GitLab REST with a personal access token (read_api). Groups and projects narrow the MR lists. */
+export const gitlabRestSource = (baseUrl: string, o: { groups?: string[]; projects?: string[] } = {}): SourceConfig => ({
+  id: 'gitlab',
+  type: 'gitlab-rest',
+  server: { transport: 'rest', baseUrl: `${baseUrl.replace(/\/+$/, '')}/api/v4`, headers: { 'PRIVATE-TOKEN': '${GITLAB_TOKEN}' } },
+  options: { ...(o.groups?.length ? { groups: o.groups } : {}), ...(o.projects?.length ? { projects: o.projects } : {}) },
+});
+
+/**
+ * Jira REST with a personal Atlassian API token (Basic e-mail:token). A classic token calls the site;
+ * a scoped token calls the API gateway https://api.atlassian.com/ex/jira/<cloudId>.
+ */
+export const jiraRestSource = (o: { siteUrl: string; cloudId?: string; gateway?: boolean; boards?: Array<{ id: number; name?: string }>; approvalStatuses?: string[] }): SourceConfig => ({
+  id: 'jira',
+  type: 'jira-rest',
+  server: { transport: 'rest', baseUrl: o.gateway && o.cloudId ? `https://api.atlassian.com/ex/jira/${o.cloudId}` : o.siteUrl.replace(/\/+$/, ''), headers: { Authorization: 'Basic ${JIRA_AUTH}' } },
+  options: { siteUrl: o.siteUrl.replace(/\/+$/, ''), ...(o.cloudId ? { cloudId: o.cloudId } : {}), ...(o.boards?.length ? { boards: o.boards } : {}), ...(o.approvalStatuses?.length ? { approvalStatuses: o.approvalStatuses } : {}) },
+});
+
+/** Microsoft Graph (Teams, Outlook) with a public-client app registration and device code sign-in. */
+export const graphSource = (o: { tenant: string; clientId: string; teams?: boolean; mail?: boolean; calendar?: boolean }): SourceConfig => ({
+  id: 'microsoft',
+  type: 'graph',
+  server: { transport: 'rest', baseUrl: 'https://graph.microsoft.com/v1.0', microsoft: { tenant: o.tenant, clientId: o.clientId, scopes: GRAPH_SCOPES } },
+  options: { teams: { enabled: o.teams !== false }, mail: { enabled: o.mail !== false }, calendar: { enabled: o.calendar !== false } },
 });
 
 export const githubSource = (): SourceConfig => ({

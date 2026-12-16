@@ -102,6 +102,10 @@ export async function pollSource(s: ConnectedSource, now: Date): Promise<{ items
       .poll({
         now,
         warn: (m) => stats.errors.push(m),
+        note: (m) => {
+          stats.notes ??= [];
+          if (!stats.notes.includes(m)) stats.notes.push(m);
+        },
         async call<T>(tool: string, args: Record<string, unknown> = {}, opts: CallOptions = {}) {
           stats.toolCalls++;
           try {

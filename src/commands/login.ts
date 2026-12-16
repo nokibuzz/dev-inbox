@@ -26,7 +26,7 @@ async function oauthSource(id: string | undefined, file: string): Promise<{ sour
   } catch {
     return { error: `no config at ${file}. Run dev-inbox wizard first.` };
   }
-  const withOauth = (parsed.sources ?? []).filter((s) => s.server.transport === 'http' && s.server.oauth);
+  const withOauth = (parsed.sources ?? []).filter((s) => (s.server.transport === 'http' && s.server.oauth) || (s.server.transport === 'rest' && s.server.microsoft));
   const source = withOauth.find((s) => s.id === id) ?? (!id && withOauth.length === 1 ? withOauth[0] : undefined);
   if (!source) return { error: `usage: dev-inbox login <source>. OAuth sources: ${withOauth.map((s) => s.id).join(', ') || 'none'}` };
   return { source, features: parsed.features };
@@ -38,6 +38,20 @@ export async function loginCommand(args: string[], config = configPath()): Promi
   if (!source) {
     console.error(error);
     return 2;
+  }
+  if (source.server.transport === 'rest' && source.server.microsoft) {
+    // Microsoft: device code flow, works without a local callback port and behind company SSO.
+    const { deviceCodeLogin } = await import('../rest/microsoft.js');
+    const r = await deviceCodeLogin(source.id, source.server.microsoft, (message, url, code) => {
+      console.log(message || `Open ${url} and enter the code ${code}`);
+      openBrowser(new URL(url));
+    });
+    if (!r.ok) {
+      console.error(`${source.id}: sign-in failed: ${r.error}${/AADSTS65001|consent/i.test(r.error) ? ' → your admin must approve the app (admin consent)' : /AADSTS7000218|public client/i.test(r.error) ? ' → the app registration needs "Allow public client flows" = Yes' : ''}`);
+      return 1;
+    }
+    console.log(`✓ Signed in to ${source.id}. Check it: dev-inbox doctor`);
+    return 0;
   }
   if (!featureOn('oauth', features)) {
     console.error(`OAuth is turned off (features.oauth or ${featureEnv('oauth')}). Turn it on: dev-inbox feature oauth on`);

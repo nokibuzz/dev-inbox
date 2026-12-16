@@ -15,6 +15,8 @@ export interface PollContext {
   call<T>(tool: string, args?: Record<string, unknown>, opts?: CallOptions): Promise<T | undefined>;
   /** Records a problem that is not a tool error, e.g. an unmappable result. */
   warn(message: string): void;
+  /** Records what a poll verified (signed-in user, board names): doctor shows notes, the inbox does not. */
+  note?(message: string): void;
   now: Date;
 }
 
