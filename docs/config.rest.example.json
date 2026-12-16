@@ -1,0 +1,28 @@
+{
+  "pollSeconds": 120,
+  "sources": [
+    {
+      "id": "jira",
+      "type": "jira-rest",
+      "server": { "transport": "rest", "baseUrl": "https://your-company.atlassian.net", "headers": { "Authorization": "Basic ${JIRA_AUTH}" } },
+      "options": { "siteUrl": "https://your-company.atlassian.net", "boards": [{ "id": 101 }, { "id": 202 }], "approvalStatuses": ["Awaiting Approval"] }
+    },
+    {
+      "id": "gitlab",
+      "type": "gitlab-rest",
+      "server": { "transport": "rest", "baseUrl": "https://gitlab.example.com/api/v4", "headers": { "PRIVATE-TOKEN": "${GITLAB_TOKEN}" } },
+      "options": { "groups": ["acme/payments"] }
+    },
+    {
+      "id": "microsoft",
+      "type": "graph",
+      "server": {
+        "transport": "rest",
+        "baseUrl": "https://graph.microsoft.com/v1.0",
+        "microsoft": { "tenant": "your-company.com", "clientId": "00000000-0000-0000-0000-000000000000", "scopes": ["User.Read", "Chat.Read", "Mail.Read", "Calendars.Read", "offline_access"] }
+      },
+      "options": { "teams": { "enabled": true }, "mail": { "enabled": true }, "calendar": { "enabled": true } }
+    }
+  ],
+  "alerts": { "desktop": true, "teams": { "webhook": "${TEAMS_WEBHOOK_URL}" } }
+}

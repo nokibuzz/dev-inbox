@@ -281,6 +281,24 @@ export const DEFAULT_RULES: Rule[] = [
     reason: (i) => `Assigned to you, ${i.status ?? 'open'}`,
   },
   {
+    id: 'unread-mail-important',
+    bucket: 'today',
+    when: (i) => i.kind === 'mention' && !!i.labels?.includes('mail') && i.priority === 'high',
+    reason: (i) => `Important unread mail from ${i.author ?? 'someone'}`,
+  },
+  {
+    id: 'unread-mail',
+    bucket: 'digest',
+    when: (i) => i.kind === 'mention' && !!i.labels?.includes('mail'),
+    reason: (i) => `Unread mail from ${i.author ?? 'someone'}`,
+  },
+  {
+    id: 'team-board',
+    bucket: 'digest',
+    when: (i) => !!i.labels?.includes('board') && !i.mine,
+    reason: (i) => `On the board${i.project ? ` (${i.project})` : ''}: ${i.status ?? 'open'}${i.author ? ` · ${i.author}` : ''}`,
+  },
+  {
     id: 'default',
     bucket: 'digest',
     when: () => true,

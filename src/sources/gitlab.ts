@@ -124,9 +124,11 @@ export function branchIssueKeys(branch: string): string[] {
   return [...new Set([...exact, ...loose])];
 }
 
-function mrKeys(m: GlMergeRequest): string[] {
+/** `strict`: only ticket keys written as keys (PAY-102), never guessed from a lower-case branch name. */
+export function mrKeys(m: GlMergeRequest, strict = false): string[] {
   const ref = refKey(mrProject(m), m.source_branch);
-  return [`mr:${m.references.full}`, branchKey(mrProject(m), m.source_branch), ...(ref ? [ref] : []), ...issueKeys(m.title), ...branchIssueKeys(m.source_branch)];
+  const tickets = strict ? issueKeys(m.title, m.source_branch) : [...issueKeys(m.title), ...branchIssueKeys(m.source_branch)];
+  return [...new Set([`mr:${m.references.full}`, branchKey(mrProject(m), m.source_branch), ...(ref ? [ref] : []), ...tickets])];
 }
 
 export function fromTodo(source: string, t: GlTodo, me: GlUser, mrByRef?: Map<string, MrInfo>): InboxItem {

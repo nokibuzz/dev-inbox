@@ -3,11 +3,14 @@ import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotoc
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { FileOAuthProvider, type OAuthOptions } from './oauth.js';
+import { restConnection, type RestServer } from '../rest/http.js';
+import { microsoftToken } from '../rest/microsoft.js';
 
 export type ServerConfig =
   | { transport: 'stdio'; command: string; args?: string[]; env?: Record<string, string> }
   | { transport: 'http'; url: string; headers?: Record<string, string>; oauth?: OAuthOptions }
-  | { transport: 'custom'; create: () => Transport };
+  | { transport: 'custom'; create: () => Transport }
+  | RestServer;
 
 export interface McpConnection {
   client: Client;
@@ -18,6 +21,8 @@ export interface McpConnection {
 
 /** `name` is the source id; OAuth tokens are stored under it. */
 export async function connect(name: string, config: ServerConfig, opts: { authProvider?: FileOAuthProvider } = {}): Promise<McpConnection> {
+  // Direct REST (Jira, GitLab, Microsoft Graph): no MCP server, same call shape for adapters.
+  if (config.transport === 'rest') return restConnection(config, config.microsoft ? { token: microsoftToken(name, config.microsoft) } : {});
   const transport =
     config.transport === 'stdio'
       ? new StdioClientTransport({

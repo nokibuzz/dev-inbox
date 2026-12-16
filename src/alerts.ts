@@ -5,6 +5,7 @@ import { desktopNotify } from './notify.js';
 import { maskSecrets } from './mask.js';
 import type { Visible } from './store/state.js';
 import { fingerprint } from './store/state.js';
+import { postTeams, teamsPayload, type TeamsConfig, type TeamsResult } from './teams.js';
 
 /**
  * Alerts: what deserves an interruption. They go to the desktop (osascript, notify-send).
@@ -22,6 +23,8 @@ export interface AlertsConfig {
   batchOver?: number;
   /** Daily briefs from the daemon: a morning brief and an end-of-day summary ("09:00", "18:00"). Weekdays only unless weekends. */
   brief?: { morning?: string; evening?: string; weekends?: boolean };
+  /** Teams channel or chat through a Workflows webhook. See src/teams.ts. */
+  teams?: TeamsConfig;
   /** Set from the config, not by the user: demo alerts are labeled [SYNTHETIC]. */
   synthetic?: boolean;
 }
@@ -109,11 +112,14 @@ export function dueBrief(brief: AlertsConfig['brief'], now: Date): 'morning' | '
 
 export interface AlertSink {
   claimOnce(key: string, now: Date): boolean;
+  /** Stores the last Teams result for doctor. Optional: tests may leave it out. */
+  put?(key: string, value: unknown): void;
 }
 
 export interface SendResult {
   sent: Alert[];
   errors: string[];
+  teams?: TeamsResult[];
 }
 
 /**
@@ -126,16 +132,28 @@ export async function sendAlerts(
   cfg: AlertsConfig,
   sink: AlertSink,
   now: Date,
-  deps: { desktop?: (title: string, body: string) => void } = {},
+  deps: { desktop?: (title: string, body: string) => void; teams?: (url: string, payload: object) => Promise<TeamsResult> } = {},
 ): Promise<SendResult> {
   const result: SendResult = { sent: [], errors: [] };
   const desktop = deps.desktop ?? desktopNotify;
   const claimed = alerts.filter((a) => sink.claimOnce(a.key, now));
-  for (const alert of batchAlerts(claimed, cfg.batchOver ?? 3)) {
+  const batch = batchAlerts(claimed, cfg.batchOver ?? 3);
+  for (const alert of batch) {
     result.sent.push(alert);
     // Demo data is labeled: it must never look like a real incident.
     const title = cfg.synthetic ? `[SYNTHETIC] ${alert.title}` : alert.title;
     if (cfg.desktop !== false) desktop(`Dev Inbox: ${title}`, maskSecrets(alert.body));
+  }
+  // Teams: demo alerts never go to a shared channel. Claimed separately, so desktop and Teams stay independent.
+  const url = cfg.teams?.enabled !== false ? cfg.teams?.webhook : undefined;
+  if (url && !cfg.synthetic) {
+    const post = deps.teams ?? ((u: string, p: object) => postTeams(u, p));
+    for (const alert of batch.filter((a) => sink.claimOnce(`teams:${a.key}`, now))) {
+      const r = await post(url, teamsPayload(alert));
+      result.teams = [...(result.teams ?? []), r];
+      sink.put?.('teams:last', { at: now.toISOString(), ...r });
+      if (r.state !== 'accepted') result.errors.push(`teams: ${r.detail}`);
+    }
   }
   return result;
 }

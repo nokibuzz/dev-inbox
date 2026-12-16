@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import './nodeCheck.js';
 import { quietSqliteWarning } from './commands/common.js';
 
 /**
@@ -8,12 +9,13 @@ const USAGE = `dev-inbox: who is waiting on me, what of mine broke, what is my d
 
 usage:
   dev-inbox [--config file] [--demo] [--once] [--interval s]  the inbox (TUI), or one JSON poll with --once
-  dev-inbox wizard (or init)                                step-by-step setup: sources, tokens, agent hooks
+  dev-inbox wizard [--profile file]                         step-by-step setup: Jira, GitLab, Teams/Outlook, alerts, agent hooks
+                                                            (--profile: team defaults from a ViperTerm profile; tokens only here)
   dev-inbox guide                                           the inbox with the guide open (also /guide inside)
   dev-inbox doctor [--offline] [--json] [--copy]            what works, what is off, what to fix (--copy: redacted, for a bug report)
   dev-inbox version [--json]                                version, events protocol and commands (for ViperTerm and scripts)
   dev-inbox demo                                            1-minute preview with fake agents and jobs
-  dev-inbox login <source> | logout <source>                OAuth sign-in (e.g. Google Calendar), opens a browser
+  dev-inbox login <source> | logout <source>                sign-in: Microsoft (device code) or OAuth (Google Calendar)
   dev-inbox feature [name] [on|off]                         list or switch feature flags (oauth)
   dev-inbox source [id] [on|off]                            list sources, or turn off one you cannot access
   dev-inbox status [--json|--xbar] [--config file]          one line for tmux, starship, Claude Code, or the menu bar
@@ -28,7 +30,7 @@ usage:
   dev-inbox standup [--copy]                                yesterday, today, blockers: ready to paste
   dev-inbox brief [morning|evening]                         the daily brief the daemon sends
   dev-inbox health [test [service]] [--json]                post-deploy checks: verdicts, or test the probes now
-  dev-inbox alert test                                      send a test desktop alert
+  dev-inbox alert test                                      send a test alert (desktop, and Teams when set up)
   dev-inbox mcp [--config file]                             MCP server: agents ask what needs you
   dev-inbox focus [minutes|off]                             start or stop a focus block
   dev-inbox hook <claude|codex> [json]                      called by agent hooks; prints nothing
@@ -119,7 +121,7 @@ switch (command) {
     const { sendAlerts } = await import('./alerts.js');
     const { openLocal } = await import('./commands/common.js');
     if (rest[0] !== 'test') {
-      console.error('usage: dev-inbox alert test');
+      console.error('usage: dev-inbox alert test   (desktop, and Teams when set up)');
       process.exit(2);
     }
     const cfg = alertsOf(await loadConfig(option(rest, '--config')));
@@ -132,6 +134,9 @@ switch (command) {
     );
     local.close();
     console.log(`desktop: ${cfg.desktop !== false ? 'sent' : 'off (dev-inbox wizard, step Alerts)'}`);
+    const t = r.teams?.[0];
+    console.log(`teams:   ${t ? `${t.state} · ${t.detail}` : cfg.teams?.webhook ? 'not sent' : 'not set up (dev-inbox wizard, step Alerts)'}`);
+    if (t?.state === 'accepted') console.log('         Check the channel: Teams Workflows does not report delivery.');
     process.exit(r.errors.length ? 1 : 0);
   }
   case 'poll': {

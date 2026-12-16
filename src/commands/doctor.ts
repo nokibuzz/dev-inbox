@@ -42,16 +42,32 @@ export function formatDoctor(checks: Check[], color = false): string {
   const width = Math.max(...checks.map((c) => c.name.length)) + 2;
   const lines = checks.map((c) => `  ${paint(c.state, ICON[c.state])} ${c.name.padEnd(width)}${c.detail}`);
   const count = (s: CheckState) => checks.filter((c) => c.state === s).length;
-  const summary = [`${count('ok')} ok`, count('fix') ? `${count('fix')} to fix` : '', count('off') ? `${count('off')} off` : '', count('untested') ? `${count('untested')} not tested (offline)` : ''].filter(Boolean).join(' · ');
+  const summary = [`${count('ok')} ok`, count('fix') ? `${count('fix')} to fix` : '', count('off') ? `${count('off')} off` : '', count('untested') ? `${count('untested')} not tested` : ''].filter(Boolean).join(' · ');
   return ['Dev Inbox doctor', ...lines, '', summary, count('fix') || count('off') ? 'Fix or add: dev-inbox wizard' : ''].filter((l, i, a) => l || i < a.length - 1).join('\n');
 }
 
-/** Why a call failed, in words a developer can act on. */
-export function explainError(msg: string): string {
+/** Why a call failed, in words a developer can act on. `type` is the source type (REST sources differ). */
+export function explainError(msg: string, type = ''): string {
   if (/not signed in/i.test(msg)) return '';
-  if (/\b401\b|unauthori[sz]ed/i.test(msg)) return ' → sign-in rejected: token wrong or expired, or this user may not use the MCP server (ask your admin)';
-  if (/\b403\b|forbidden/i.test(msg)) return ' → no permission: missing token scope or project access';
-  if (/\b404\b|not found/i.test(msg)) return ' → not found: wrong site URL, or the tool or user does not exist on this server';
+  const jira = type === 'jira-rest' || /\/rest\/(api|agile)\//.test(msg);
+  const gitlab = type === 'gitlab-rest';
+  const graph = type === 'graph';
+  if (/not JSON|sign-in page/i.test(msg)) return ' → a sign-in page answered instead of the API: wrong URL, or company SSO/VPN in between';
+  if (/\b401\b|unauthori[sz]ed/i.test(msg)) {
+    if (jira) return ' → login rejected: Atlassian e-mail or API token wrong, expired or revoked (new token: dev-inbox wizard)';
+    if (gitlab) return ' → token rejected: GitLab token wrong, expired or revoked (new token with read_api: dev-inbox wizard)';
+    if (graph) return ' → Microsoft sign-in expired or revoked: dev-inbox login microsoft';
+    return ' → sign-in rejected: token wrong or expired, or this user may not use the MCP server (ask your admin)';
+  }
+  if (/\b(403|404)\b/.test(msg) && /\/board\/\d+/.test(msg)) return ' → board not found, or your account cannot see it: check the board id in the profile and your board access';
+  if (/\b403\b|forbidden/i.test(msg)) {
+    if (gitlab) return ' → no permission: the token needs read_api, and you need access to the group or project';
+    if (graph) return ' → no permission: the app registration lacks this scope, or admin consent is missing';
+    return ' → no permission: missing token scope or project access';
+  }
+  if (/\b429\b|too many requests/i.test(msg)) return ' → rate limit: Dev Inbox waited and will try again; raise pollSeconds if this repeats';
+  if (/\b404\b|not found/i.test(msg)) return gitlab ? ' → not found: wrong GitLab URL, or a group/project path in the profile does not exist' : ' → not found: wrong site URL, or the tool or user does not exist on this server';
+  if (/ENOTFOUND|ECONNREFUSED|fetch failed|EAI_AGAIN/i.test(msg)) return ' → server unreachable: VPN off or wrong URL';
   if (/no answer in|timed? ?out|ETIMEDOUT/i.test(msg)) return ' → no answer: VPN off or server unreachable';
   return '';
 }
@@ -62,7 +78,7 @@ const short = (msg: string, n = 110) => msg.replace(/\s+/g, ' ').slice(0, n);
  * Connects, checks the tools, then runs the source's real read-only poll once (the same calls the inbox
  * makes). "Connected" alone is not enough: a server can list its tools and still refuse every query.
  */
-async function checkSource(s: SourceConfig, tools: string[], timeoutMs: number, probe = true): Promise<Check> {
+export async function checkSource(s: SourceConfig, tools: string[], timeoutMs: number, probe = true): Promise<Check> {
   const started = Date.now();
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -70,8 +86,8 @@ async function checkSource(s: SourceConfig, tools: string[], timeoutMs: number, 
       (async () => {
         const conn = await connect(s.id, s.server);
         try {
-          const { tools: list } = await conn.client.listTools();
-          const names = list.map((t) => t.name);
+          // REST sources have no tool list: the poll itself is the test.
+          const names = s.server.transport === 'rest' ? tools : (await conn.client.listTools()).tools.map((t) => t.name);
           const missing = tools.filter((t) => !names.includes(t));
           if (missing.length || !probe) return { missing, query: undefined };
           let adapter;
@@ -94,6 +110,14 @@ async function checkSource(s: SourceConfig, tools: string[], timeoutMs: number, 
     if (result.missing.length) return { name: s.id, state: 'fix', detail: `connected, but tools missing: ${result.missing.join(', ')}` };
     const toolsText = `${tools.length}/${tools.length} tools`;
     const q = result.query;
+    if (s.server.transport === 'rest' && q) {
+      const notes = (q.notes ?? []).filter((n) => !/^GET /.test(n)).join(' · ');
+      if (q.errors.length) {
+        const first = q.errors[0] ?? '';
+        return { name: s.id, state: 'fix', detail: `REST · ${notes ? `${notes} · ` : ''}failed (${q.errors.length}/${q.toolCalls} calls): ${short(first)}${explainError(q.errors.join(' '), s.type)}` };
+      }
+      return { name: s.id, state: 'ok', detail: `REST · ${notes ? `${notes} · ` : ''}${q.items} item${q.items === 1 ? '' : 's'} · ${ms} ms` };
+    }
     if (!q) return { name: s.id, state: 'ok', detail: `connected · ${toolsText} · ${ms} ms` };
     if (q.errors.length) {
       const first = q.errors[0] ?? '';
@@ -102,7 +126,7 @@ async function checkSource(s: SourceConfig, tools: string[], timeoutMs: number, 
     return { name: s.id, state: 'ok', detail: `connected · ${toolsText} · query ok, ${q.items} item${q.items === 1 ? '' : 's'} · ${ms} ms` };
   } catch (err) {
     const msg = short(err instanceof Error ? err.message : String(err), 90);
-    return { name: s.id, state: 'fix', detail: `cannot connect: ${msg}${explainError(msg)}` };
+    return { name: s.id, state: 'fix', detail: `cannot connect: ${msg}${explainError(msg, s.type)}` };
   } finally {
     clearTimeout(timer);
   }
@@ -232,6 +256,7 @@ export async function runDoctor(opts: { config?: string; offline?: boolean; time
   checks.push(...(await Promise.all(sourceChecks)));
   checks.push(await discoveryCheck(config));
   checks.push(await alertsCheck(config));
+  checks.push(await teamsCheck(config));
   checks.push(healthCheck(config));
   checks.push(...localChecks());
   return checks;
@@ -252,6 +277,29 @@ async function alertsCheck(config: AppConfig): Promise<Check> {
   const running = daemon && Date.now() - new Date(daemon.at).getTime() < 3 * 60_000;
   if (running) return { name: 'alerts', state: 'ok', detail: `${where} · daemon running (pid ${daemon!.pid}), alerts also when the inbox is closed` };
   return { name: 'alerts', state: where === 'none' ? 'off' : 'ok', detail: `${where} · only while the inbox is open (background: dev-inbox wizard, step Alerts)` };
+}
+
+/** Teams alerts: set up, secret present, URL shape, and the last send (accepted is not delivered). */
+async function teamsCheck(config: AppConfig): Promise<Check> {
+  const raw = config.alerts?.teams;
+  if (!raw?.webhook) return { name: 'teams alerts', state: 'off', detail: 'not set up (dev-inbox wizard, step Alerts: Teams Workflows webhook)' };
+  if (raw.enabled === false) return { name: 'teams alerts', state: 'off', detail: 'turned off in config (alerts.teams.enabled)' };
+  const cfg = alertsOf(config).teams;
+  if (!cfg?.webhook) return { name: 'teams alerts', state: 'fix', detail: 'TEAMS_WEBHOOK_URL not set in secrets.env · dev-inbox wizard' };
+  const { validWebhook } = await import('../teams.js');
+  const bad = validWebhook(cfg.webhook);
+  if (bad) return { name: 'teams alerts', state: 'fix', detail: `webhook URL: ${bad}` };
+  let last: { at: string; state: string; detail: string } | undefined;
+  try {
+    const { openLocal } = await import('./common.js');
+    const local = await openLocal();
+    last = local.get('teams:last');
+    local.close();
+  } catch {
+    // no local file yet
+  }
+  if (!last) return { name: 'teams alerts', state: 'untested', detail: 'set up, nothing sent yet · test: dev-inbox alert test' };
+  return { name: 'teams alerts', state: last.state === 'accepted' ? 'ok' : 'fix', detail: `last send ${last.at.slice(0, 16).replace('T', ' ')}: ${last.detail}` };
 }
 
 /** Post-deploy health: configured services, and whether each probe server can start here. */
@@ -287,6 +335,10 @@ export function redactReport(text: string, home = homedir()): string {
   return text
     .split(home)
     .join('~')
+    .replace(/signed in as [^·\n]+/g, 'signed in as <user> ')
+    .replace(/board \d+ "[^"]*"/g, 'board <id> "<board>"')
+    .replace(/board \d+/g, 'board <id>')
+    .replace(/groups: [^·\n]+/g, 'groups: <groups> ')
     .replace(/https?:\/\/[^\s/'"]+/gi, (m) => `${m.split('://')[0]}://<host>`)
     .replace(/\b[\w.+-]+@[\w-]+(\.[\w-]+)+\b/g, '<email>')
     .replace(/\b(glpat|ghp|github_pat|xox[abp]|ATATT|sk-[a-z]+)[-_\w]{8,}/gi, '<token>')

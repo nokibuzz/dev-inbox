@@ -2,6 +2,9 @@ import { createArgocdAdapter } from './argocd.js';
 import { createDeclarativeAdapter } from './declarative.js';
 import { createGitlabAdapter } from './gitlab.js';
 import { createJiraAdapter } from './jira.js';
+import { createJiraRestAdapter } from './jiraRest.js';
+import { createGitlabRestAdapter } from './gitlabRest.js';
+import { createGraphAdapter } from './graph.js';
 import type { SourceAdapter, SourceConfig } from './types.js';
 
 /**
@@ -11,6 +14,9 @@ import type { SourceAdapter, SourceConfig } from './types.js';
 const FACTORIES: Record<string, (config: SourceConfig) => SourceAdapter> = {
   gitlab: createGitlabAdapter,
   jira: createJiraAdapter,
+  'jira-rest': createJiraRestAdapter,
+  'gitlab-rest': createGitlabRestAdapter,
+  graph: createGraphAdapter,
   argocd: createArgocdAdapter,
   declarative: createDeclarativeAdapter,
 };
