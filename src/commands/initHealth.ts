@@ -7,6 +7,36 @@ export interface Ask {
   ask(q: string, def?: string): Promise<string>;
   yes(q: string, def: boolean): Promise<boolean>;
   secret(q: string): Promise<string>;
+  /** Pick one or more (0-based indexes). Default: none. */
+  choose?(q: string, options: string[], def?: number[]): Promise<number[]>;
+}
+
+/** The observability tools the health checks can use. */
+export const HEALTH_TOOLS = ['Grafana (Prometheus metrics, Loki logs)', 'Sentry (new errors)', 'VictoriaLogs (error logs, LogsQL)', 'HTTP health endpoint (e.g. /actuator/health)'] as const;
+
+/** VictoriaLogs over REST. The token is optional: many teams reach it on the VPN without one. */
+export function victoriaServer(url: string, o: { token?: boolean; accountId?: string; projectId?: string } = {}): ServerConfig {
+  const headers: Record<string, string> = {};
+  if (o.token) headers.Authorization = 'Bearer ${VICTORIALOGS_TOKEN}';
+  if (o.accountId) headers.AccountID = o.accountId;
+  if (o.projectId) headers.ProjectID = o.projectId;
+  // The UI link (…/select/vmui/) and the API share the base: keep only scheme, host and any path prefix before /select.
+  const base = url.replace(/\/+$/, '').replace(/\/select(\/.*)?$/, '');
+  return { transport: 'rest', baseUrl: base, headers, timeoutMs: 20_000 };
+}
+
+/** One small read (the last 5 minutes, one line) to check the URL, the token and the tenant. */
+export async function testVictoria(server: ServerConfig, token: string | undefined): Promise<string | undefined> {
+  if (server.transport !== 'rest') return 'not a REST server';
+  const headers = Object.fromEntries(Object.entries(server.headers ?? {}).map(([k, v]) => [k, v.replace('${VICTORIALOGS_TOKEN}', token ?? process.env.VICTORIALOGS_TOKEN ?? '')]));
+  try {
+    const { requestJson } = await import('../rest/http.js');
+    const now = Date.now();
+    await requestJson({ ...server, headers }, 'GET /select/logsql/query', { query: '*', limit: 1, start: new Date(now - 5 * 60_000).toISOString(), end: new Date(now).toISOString(), $lines: true });
+    return undefined;
+  } catch (err) {
+    return err instanceof Error ? err.message.slice(0, 200) : String(err);
+  }
 }
 
 /** Pinned like the other servers: a new release changes nothing until the pin moves. Checked 2026-12-13. */
@@ -15,6 +45,7 @@ export const SENTRY_MCP_PACKAGE = '@sentry/mcp-server@4.8.0';
 /** Read-only and only the tool groups the probes use. */
 const GRAFANA_ARGS = ['--disable-write', '--enabled-tools', 'datasource,prometheus,loki'];
 
+const withScheme = (u: string) => (/^https?:\/\//.test(u) ? u : `https://${u}`);
 const onPath = (bin: string) => spawnSync('which', [bin], { stdio: 'ignore' }).status === 0;
 
 /** How to start the Grafana MCP server here: its binary, uvx, or docker. */
@@ -75,17 +106,24 @@ export async function healthStep(
   secrets: Record<string, string>,
   say: (s: string) => void,
   dim: (s: string) => string,
-  deps: { has?: (bin: string) => boolean } = {},
+  deps: { has?: (bin: string) => boolean; victoria?: typeof testVictoria; defaults?: { victorialogs?: { url?: string; serviceField?: string } } } = {},
 ): Promise<HealthConfig | undefined> {
   say(dim('After your change is deployed, Dev Inbox watches the service for a while and tells you "all good,'));
   say(dim('compared with before" or "problem: look here first". Read-only: it queries Grafana and Sentry.'));
   if (existing?.services.length && (await p.yes(`Keep the current health checks (${existing.services.map((s) => s.name).join(', ')})?`, true))) return existing;
-  if (!(await p.yes('Set up post-deploy health checks?', false))) return undefined;
+  if (!(await p.yes('Set up post-deploy health checks?', Boolean(deps.defaults?.victorialogs)))) return undefined;
+
+  // One or more tools; each later question belongs to a tool you picked.
+  const defPick = deps.defaults?.victorialogs ? [2] : [];
+  const picked = p.choose ? await p.choose('Which tools does your team use? (one or more)', [...HEALTH_TOOLS], defPick) : [0, 1, 3];
+  const use = { grafana: picked.includes(0), sentry: picked.includes(1), victoria: picked.includes(2), http: picked.includes(3) };
+  if (!picked.length) return undefined;
 
   const servers: Record<string, ServerConfig> = {};
   let promUid: string | undefined;
   let lokiUid: string | undefined;
-  const url = await p.ask('Grafana URL, e.g. https://grafana.example.com (Enter: no Grafana)');
+  let victoriaField: string | undefined;
+  const url = use.grafana ? await p.ask('Grafana URL, e.g. https://grafana.example.com (Enter: no Grafana)') : '';
   if (url) {
     const token = await p.secret('Grafana service account token (the Viewer role is enough)');
     if (token) secrets.GRAFANA_SERVICE_ACCOUNT_TOKEN = token;
@@ -107,8 +145,30 @@ export async function healthStep(
     lokiUid = (await p.ask('Loki datasource UID (Enter: none)', lokiUid ?? '')) || undefined;
   }
 
+  if (use.victoria) {
+    const vurl = await p.ask('VictoriaLogs URL (the UI link works too)', deps.defaults?.victorialogs?.url ?? 'https://victorialogs.example.com');
+    if (vurl) {
+      say(dim('  A token is optional: Enter if VictoriaLogs answers on your VPN without one (vmauth or a proxy may need it).'));
+      for (;;) {
+        const token = await p.secret('VictoriaLogs token (Bearer)');
+        const tenant = await p.ask('Tenant as AccountID:ProjectID (Enter: default tenant)');
+        const [accountId, projectId] = tenant.split(':').map((x) => x.trim());
+        const server = victoriaServer(withScheme(vurl), { token: Boolean(token || process.env.VICTORIALOGS_TOKEN), accountId: accountId || undefined, projectId: projectId || undefined });
+        say('  Testing…');
+        const err = await (deps.victoria ?? testVictoria)(server, token || undefined);
+        say(err ? `  ✗ ${err}` : '  ✓ VictoriaLogs answered (last 5 minutes, one line)');
+        if (!err || !(await p.yes('  Try another token or tenant?', true))) {
+          if (token) secrets.VICTORIALOGS_TOKEN = token;
+          servers.victorialogs = server;
+          break;
+        }
+      }
+      victoriaField = await p.ask('Log field that names the service', deps.defaults?.victorialogs?.serviceField ?? 'service_name');
+    }
+  }
+
   let sentryOrg: string | undefined;
-  const org = await p.ask('Sentry organization slug (Enter: no Sentry)');
+  const org = use.sentry ? await p.ask('Sentry organization slug (Enter: no Sentry)') : '';
   if (org) {
     sentryOrg = org;
     const token = await p.secret('Sentry auth token (read scopes are enough; Enter: use your `sentry auth login`)');
@@ -117,7 +177,7 @@ export async function healthStep(
     servers.sentry = sentryServer(host || undefined);
     if (!token) (servers.sentry as { env: Record<string, string> }).env = { MCP_SKILLS: 'inspect', ...(host ? { SENTRY_HOST: host } : {}) };
   }
-  if (!Object.keys(servers).length && !(await p.yes('No Grafana and no Sentry: check only an HTTP health endpoint?', false))) return undefined;
+  if (!Object.keys(servers).length && !use.http && !(await p.yes('No tool set up: check only an HTTP health endpoint?', false))) return undefined;
 
   const services: HealthService[] = [];
   for (;;) {
@@ -140,8 +200,12 @@ export async function healthStep(
       const label = await p.ask('Loki label that names the service', 'app');
       s.loki = { datasourceUid: lokiUid, query: `{${label}="${name}"} |~ "(?i)(error|exception)"` };
     }
+    if (servers.victorialogs && victoriaField) {
+      const q = `${victoriaField}:="${name.replace(/"/g, '\\"')}" i(error)`;
+      s.victorialogs = { query: await p.ask('LogsQL for this service\'s errors', q) };
+    }
     if (sentryOrg) s.sentry = { organizationSlug: sentryOrg, projectSlug: await p.ask('Sentry project slug', name) };
-    const http = await p.ask('Health endpoint URL, e.g. https://payments.example.com/actuator/health (Enter: none)');
+    const http = use.http || !Object.keys(servers).length ? await p.ask('Health endpoint URL, e.g. https://payments.example.com/actuator/health (Enter: none)') : '';
     if (http) s.http = { url: http };
     services.push(s);
   }

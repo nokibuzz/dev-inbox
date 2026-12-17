@@ -2,7 +2,7 @@ import { shaKey, type InboxItem } from '../core/item.js';
 import type { Card } from '../core/triage.js';
 import { connect, type McpConnection, type ServerConfig } from '../mcp/connect.js';
 import { maskSecrets } from '../mask.js';
-import { groupSignatures, judge, readLoki, readProm, readSentry, type Finding, type Metrics, type Thresholds, type Units } from './probes.js';
+import { groupSignatures, judge, readLoki, readProm, readSentry, readVictoriaCount, readVictoriaLogs, type Finding, type Metrics, type Thresholds, type Units } from './probes.js';
 
 /**
  * Post-deploy health (wave 5): after my change is deployed, Dev Inbox watches the service for a while
@@ -34,6 +34,11 @@ export interface HealthService {
   /** `query` is full LogQL with the error filter, e.g. {app="payments-api"} |~ "(?i)error|exception". */
   loki?: { server?: string; datasourceUid: string; query: string; limit?: number };
   sentry?: { server?: string; organizationSlug: string; projectSlug: string };
+  /**
+   * VictoriaLogs (REST): `query` is LogsQL that selects this service's error lines, e.g.
+   * service_name:="payments-api" level:="error". The time window is added by Dev Inbox.
+   */
+  victorialogs?: { server?: string; query: string; limit?: number };
   http?: { url: string; expect?: number };
   thresholds?: Thresholds;
 }
@@ -238,6 +243,27 @@ export class HealthMonitor {
             const x = readLoki(r);
             if (!x.value) return void errors.push(`logs: ${x.error}`);
             m.errorLinesPerMin = x.value.length / minutes;
+            m.signatures = groupSignatures(x.value);
+          },
+          (e) => void errors.push(`logs: ${msg(e)}`),
+        ),
+      );
+    }
+    if (s.victorialogs) {
+      const v = s.victorialogs;
+      const server = v.server ?? 'victorialogs';
+      const window = { start: from.toISOString(), end: to.toISOString() };
+      tasks.push(
+        Promise.all([
+          this.call(server, 'GET /select/logsql/query', { query: v.query, ...window, limit: Math.min(v.limit ?? 100, 500), $lines: true }),
+          // The exact count; optional, the sampled lines stand in when stats are not allowed.
+          this.call(server, 'GET /select/logsql/stats_query', { query: `${v.query} | stats count() errors`, ...window, time: window.end }).catch(() => undefined),
+        ]).then(
+          ([lines, stats]) => {
+            const x = readVictoriaLogs(lines);
+            if (!x.value) return void errors.push(`logs: ${x.error}`);
+            const count = readVictoriaCount(stats) ?? x.value.length;
+            m.errorLinesPerMin = count / minutes;
             m.signatures = groupSignatures(x.value);
           },
           (e) => void errors.push(`logs: ${msg(e)}`),

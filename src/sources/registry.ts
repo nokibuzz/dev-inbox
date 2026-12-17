@@ -5,6 +5,7 @@ import { createJiraAdapter } from './jira.js';
 import { createJiraRestAdapter } from './jiraRest.js';
 import { createGitlabRestAdapter } from './gitlabRest.js';
 import { createGraphAdapter } from './graph.js';
+import { createIcsAdapter } from './ics.js';
 import type { SourceAdapter, SourceConfig } from './types.js';
 
 /**
@@ -17,6 +18,7 @@ const FACTORIES: Record<string, (config: SourceConfig) => SourceAdapter> = {
   'jira-rest': createJiraRestAdapter,
   'gitlab-rest': createGitlabRestAdapter,
   graph: createGraphAdapter,
+  ics: createIcsAdapter,
   argocd: createArgocdAdapter,
   declarative: createDeclarativeAdapter,
 };

@@ -20,6 +20,8 @@ export interface AppConfig {
   pollSeconds: number;
   /** True while any source is synthetic; the UI labels the data. */
   synthetic: boolean;
+  /** No config with sources yet and no demo asked for: nothing to poll, only local agents and tasks. */
+  unconfigured?: boolean;
   sources: SourceConfig[];
   rules?: { blockingHours?: number; meetingSoonMinutes?: number; deployStuckMinutes?: number };
   /** Name the same person across tools, e.g. { "name": "Marko P", "aliases": ["marko.p", "mpetrovic"] }. */
@@ -126,13 +128,18 @@ export function SYNTHETIC_HEALTH(): HealthConfig {
  * Its `sources` replace the synthetic ones. Secrets: `${ENV_VAR}` placeholders, read from the environment
  * or ~/.dev-inbox/secrets.env, never literal tokens. A source whose secret is missing is disabled, not fatal.
  */
-export async function loadConfig(path?: string, opts: { demo?: boolean } = {}): Promise<AppConfig> {
+export async function loadConfig(path?: string, opts: { demo?: boolean; noDemo?: boolean } = {}): Promise<AppConfig> {
   const base = defaultConfig();
   if (opts.demo) return base;
   const file = path ?? (existsSync(configPath()) ? configPath() : undefined);
-  if (!file) return base;
-  return fromFile(file, base);
+  if (!file) return opts.noDemo ? unconfigured(base) : base;
+  const c = await fromFile(file, base);
+  // A settings-only file (no sources yet) is not set up either: no demo unless asked for.
+  return opts.noDemo && c.synthetic ? { ...c, synthetic: false, unconfigured: true, sources: [], health: undefined } : c;
 }
+
+/** Not set up, and no demo: no sources, no demo health servers. Local agents and tasks still work. */
+const unconfigured = (base: AppConfig): AppConfig => ({ ...base, synthetic: false, unconfigured: true, sources: [], health: undefined });
 
 /** Alert settings; the older `notifications: false` still turns desktop alerts off. */
 export function alertsOf(config: AppConfig): AlertsConfig {

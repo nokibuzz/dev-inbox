@@ -13,6 +13,7 @@ export const KIND_LABEL: Record<ItemKind, string> = {
   agent: 'AGENT',
   job: 'JOB',
   health: 'HEALTH',
+  task: 'TASK',
   other: 'OTHER',
 };
 

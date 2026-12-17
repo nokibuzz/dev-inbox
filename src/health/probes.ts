@@ -127,6 +127,24 @@ export function readLoki(raw: unknown): Read<string[]> {
 
 export const lokiLines = (raw: unknown): string[] => readLoki(raw).value ?? [];
 
+// --- VictoriaLogs: /select/logsql/query (JSON lines) and /select/logsql/stats_query --------------
+
+/** Log messages from VictoriaLogs JSON lines ({ _msg, _time, _stream, … }). An empty list is a real answer. */
+export function readVictoriaLogs(raw: unknown): Read<string[]> {
+  if (raw === null || raw === undefined || raw === '') return { value: [] };
+  if (!Array.isArray(raw)) return { error: `result not understood (${shapeOf(raw)})` };
+  return { value: raw.map((r) => (typeof r === 'string' ? r : String((r as { _msg?: unknown })?._msg ?? ''))).filter(Boolean) };
+}
+
+/** The number from a stats_query answer ({ data: { result: [{ value: [ts, "12"] }] } }). No rows: zero. */
+export function readVictoriaCount(raw: unknown): number | undefined {
+  const result = (raw as { data?: { result?: Array<{ value?: [unknown, unknown] }> } })?.data?.result;
+  if (!Array.isArray(result)) return undefined;
+  if (!result.length) return 0;
+  const n = Number(result[0]?.value?.[1]);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 /**
  * What stays the same between two lines of the same error: numbers, ids, hashes, times, quoted values
  * and paths after the first segment go. "Timeout after 5003ms for order 81723" and "…5120ms for order 1"

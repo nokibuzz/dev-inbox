@@ -1,4 +1,4 @@
-import { decideAlerts, freshCards, sendAlerts, type Alert } from '../alerts.js';
+import { decideAlerts, freshCards, meetingAlerts, sendAlerts, type Alert } from '../alerts.js';
 import { runAutomations } from '../automations.js';
 import { alertsOf, type AppConfig } from '../config.js';
 import type { SqliteStore } from '../store/sqlite.js';
@@ -123,6 +123,8 @@ export async function daemonCommand(config: AppConfig, args: string[], now: () =
           if (config.automations?.length) runAutomations(config.automations, fresh, undefined, (key) => local.claimOnce(key, tick.at));
         }
         prev = tick.view;
+        const reminders = meetingAlerts(tick.view, alerts);
+        if (reminders.length) await send(reminders);
         if (tick.polled) {
           const errors = (tick.stats ?? []).flatMap((s) => s.errors.map((e) => `${s.source}: ${e}`));
           const snapshot = toSnapshot(tick.view, tick.at, config.synthetic, errors);

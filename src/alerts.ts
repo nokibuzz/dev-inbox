@@ -74,6 +74,24 @@ export function decideAlerts(fresh: NewCard[], cfg: AlertsConfig = {}): Alert[] 
 }
 
 /**
+ * Meeting reminders: a meeting that starts within the "soon" window (default 15 min) alerts once.
+ * Meetings are not cards (they sit beside the buckets), so they need their own reminder.
+ */
+export function meetingAlerts(view: Pick<Visible, 'meetings'>, cfg: AlertsConfig = {}): Alert[] {
+  if ((cfg.muteKinds ?? []).includes('meeting')) return [];
+  return view.meetings
+    .filter((m) => m.verdict.ruleId === 'meeting-soon')
+    .map((m) => ({
+      title: `${m.verdict.reason}: ${m.item.title}`,
+      body: m.item.project ? `${m.item.project} calendar` : 'Meeting',
+      url: m.item.url,
+      priority: 'high' as const,
+      tags: ['meeting', 'now'],
+      key: `meeting:${m.item.id}`,
+    }));
+}
+
+/**
  * More alerts than `over` at once become one summary. It is built after each alert was claimed, from the
  * ones this process claimed: two processes that see the flood at different times never both send it.
  */

@@ -1,11 +1,12 @@
 import { render } from 'ink';
 import { spawn } from 'node:child_process';
 import { runAutomations } from '../automations.js';
-import { decideAlerts, sendAlerts } from '../alerts.js';
+import { decideAlerts, meetingAlerts, sendAlerts } from '../alerts.js';
 import { alertsOf, triageOptionsOf, type AppConfig } from '../config.js';
 import { triage } from '../core/triage.js';
 import { refreshLocal } from '../local/refresh.js';
 import { isLive, sessionItems } from '../local/sessions.js';
+import { TaskList, taskItems } from '../local/tasks.js';
 import { connectSources, pollAll } from '../sources/runner.js';
 import { toSnapshot } from '../store/snapshot.js';
 import { recordView } from '../core/activity.js';
@@ -56,7 +57,7 @@ export async function tuiCommand(config: AppConfig, opts: { once: boolean; now: 
     const result = await poll();
     await refreshLocal(local, now(), config.features);
     const sessions = local.sessions().filter((s) => isLive(s, now()));
-    const view = triage([...result.items, ...sessionItems(sessions)], now(), undefined, triageOptions);
+    const view = triage([...result.items, ...sessionItems(sessions), ...taskItems(new TaskList(local).all())], now(), undefined, triageOptions);
     const card = (c: (typeof view.buckets.now)[number]) => ({
       reason: c.verdict.reason,
       rule: c.verdict.ruleId,
@@ -123,7 +124,7 @@ export async function tuiCommand(config: AppConfig, opts: { once: boolean; now: 
       triageOptions={triageOptions}
       openUrl={openUrl}
       store={state}
-      local={() => ({ sessions: local.sessions(), focus: local.focus() })}
+      local={() => ({ sessions: local.sessions(), focus: local.focus(), tasks: taskItems(new TaskList(local).all()) })}
       setFocus={(f) => local.setFocus(f)}
       focusMinutes={config.focusMinutes}
       sourceNotice={
@@ -150,6 +151,9 @@ export async function tuiCommand(config: AppConfig, opts: { once: boolean; now: 
         if (config.automations?.length) runAutomations(config.automations, cards, undefined, (key) => local.claimOnce(key, now()));
       }}
       onView={(view, at, stats) => {
+        // Meeting reminders, claimed once like card alerts (the daemon sends the same ones when it runs).
+        const reminders = meetingAlerts(view, alerts);
+        if (reminders.length) void sendAlerts(reminders, alerts, local, now());
         const snapshot = toSnapshot(view, at, config.synthetic, [...stats.flatMap((s) => s.errors.map((e) => `${s.source}: ${e}`))]);
         // The view refreshes every few seconds; write only when something a reader would see changed.
         const key = JSON.stringify({ ...snapshot, at: undefined });
