@@ -10,7 +10,10 @@ import type { PollContext, SourceAdapter, SourceConfig } from './types.js';
 export interface GraphOptions {
   teams?: {
     enabled?: boolean;
-    /** Only these chat ids. Default: the most recently active chats. */
+    /**
+     * Group chats you watch: chat ids or links copied from Teams (⋯ → Copy link). Every message from someone
+     * else counts there, not only mentions. 1:1 chats and mentions elsewhere still count as before.
+     */
     chats?: string[];
     /** At most this many active chats are read per poll. Default 15. */
     maxChats?: number;
@@ -67,6 +70,31 @@ interface Event {
   attendees?: Array<{ emailAddress?: { address?: string } }>;
 }
 
+/**
+ * The chat id in a Teams link ("19:…@thread.v2"), or the id itself. Teams links come URL-encoded or not:
+ * https://teams.microsoft.com/l/chat/19%3Aabc%40thread.v2/conversations?context=…
+ */
+export function chatIdOf(linkOrId: string): string | undefined {
+  let s = linkOrId.trim();
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    // not encoded
+  }
+  return /(19:[^/?#\s"]+@thread\.(?:v2|tacv2|skype))/i.exec(s)?.[1];
+}
+
+/** The tenant id in a Teams link (tenantId=… or "tid" in its context), so nobody has to look it up. */
+export function tenantOf(link: string): string | undefined {
+  let s = link.trim();
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    // not encoded
+  }
+  return /(?:tenantId=|"tid"\s*:\s*")([0-9a-f-]{36})/i.exec(s)?.[1];
+}
+
 /** Plain text of a Teams message body (HTML), short. Only shown locally. */
 export function plainText(html: string | undefined, n = 120): string {
   return (html ?? '')
@@ -85,7 +113,7 @@ export function plainText(html: string | undefined, n = 120): string {
  * Messages in one chat that wait on me: from someone else, after the lookback start, that mention me
  * (or any message in a 1:1 chat), and with no message from me after them (then I already answered).
  */
-export function waitingMessages(messages: ChatMessage[], meId: string, chat: Pick<Chat, 'chatType'>, since: string, direct = true): ChatMessage[] {
+export function waitingMessages(messages: ChatMessage[], meId: string, chat: Pick<Chat, 'chatType'>, since: string, direct = true, watched = false): ChatMessage[] {
   const real = messages.filter((m) => (m.messageType ?? 'message') === 'message' && !m.deletedDateTime).sort((a, b) => a.createdDateTime.localeCompare(b.createdDateTime));
   const lastMine = real.filter((m) => m.from?.user?.id === meId).pop()?.createdDateTime ?? '';
   return real.filter(
@@ -94,7 +122,7 @@ export function waitingMessages(messages: ChatMessage[], meId: string, chat: Pic
       m.from.user.id !== meId &&
       m.createdDateTime >= since &&
       m.createdDateTime > lastMine &&
-      ((direct && chat.chatType === 'oneOnOne') || (m.mentions ?? []).some((x) => x.mentioned?.user?.id === meId)),
+      (watched || (direct && chat.chatType === 'oneOnOne') || (m.mentions ?? []).some((x) => x.mentioned?.user?.id === meId)),
   );
 }
 
@@ -112,16 +140,17 @@ export function createGraphAdapter(config: SourceConfig): SourceAdapter {
   async function chatItems(ctx: PollContext, me: Me, since: string): Promise<InboxItem[]> {
     const list = await ctx.call<{ value: Chat[] }>('GET /me/chats', { $expand: 'lastMessagePreview', $orderby: 'lastMessagePreview/createdDateTime desc', $top: 50 });
     if (!list) return [...seen.values()].flatMap((s) => s.items);
-    const wanted = new Set(opts.teams?.chats ?? []);
-    const active = list.value
-      .filter((c) => (wanted.size ? wanted.has(c.id) : true) && c.lastMessagePreview && c.lastMessagePreview.createdDateTime >= since)
-      .slice(0, opts.teams?.maxChats ?? 15);
+    const watched = new Set((opts.teams?.chats ?? []).map(chatIdOf).filter((x): x is string => !!x));
+    // Watched group chats first, so the per-poll limit never drops one of them.
+    const recent = list.value.filter((c) => c.lastMessagePreview && c.lastMessagePreview.createdDateTime >= since);
+    const active = [...recent.filter((c) => watched.has(c.id)), ...recent.filter((c) => !watched.has(c.id)).slice(0, opts.teams?.maxChats ?? 15)];
     const changed = active.filter((c) => seen.get(c.id)?.at !== c.lastMessagePreview!.createdDateTime);
     const pages = await Promise.all(changed.map((c) => ctx.call<{ value: ChatMessage[] }>(`GET /me/chats/${encodeURIComponent(c.id)}/messages`, { $top: 30 })));
     changed.forEach((c, i) => {
       const page = pages[i];
       if (!page) return; // keep the old checkpoint: try again next poll
-      const items = waitingMessages(page.value, me.id, c, since, opts.teams?.directChats !== false).map((m): InboxItem => {
+      const isWatched = watched.has(c.id);
+      const items = waitingMessages(page.value, me.id, c, since, opts.teams?.directChats !== false, isWatched).map((m): InboxItem => {
         const who = m.from?.user?.displayName ?? 'Someone';
         const text = plainText(m.body?.content);
         return {
@@ -133,7 +162,7 @@ export function createGraphAdapter(config: SourceConfig): SourceAdapter {
           project: c.topic ?? (c.chatType === 'oneOnOne' ? 'Teams chat' : 'Teams group'),
           author: who,
           createdAt: m.createdDateTime,
-          status: c.chatType === 'oneOnOne' ? 'direct' : 'mention',
+          status: c.chatType === 'oneOnOne' ? 'direct' : isWatched ? 'watched chat' : 'mention',
           waiting: { who, since: m.createdDateTime, for: 'answer' },
           labels: ['chat'],
           keys: [`chat:${c.id}:${m.id}`, ...issueKeys(text)],

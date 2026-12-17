@@ -5,7 +5,7 @@ Date: 2026-12-10 · Status: accepted
 ## Context
 
 Developers now wait on their own coding agents as much as on colleagues. A Claude Code session asking for
-permission blocks your work exactly like a review request. Terminal multiplexers such as Rex show programs as
+permission blocks your work exactly like a review request. Modern terminal multiplexers show programs as
 working, waiting on you, or done, let scripts react to events, and let agents drive the terminal. Dev Inbox
 should cover the same ground for notifications, without becoming a terminal.
 

@@ -9,7 +9,7 @@ const USAGE = `dev-inbox: who is waiting on me, what of mine broke, what is my d
 
 usage:
   dev-inbox [--config file] [--demo] [--once] [--interval s]  the inbox (TUI), or one JSON poll with --once
-  dev-inbox wizard [--profile file]                         step-by-step setup: Jira, GitLab, Teams/Outlook, alerts, agent hooks
+  dev-inbox wizard [part] [--profile file]                  setup menu: pick one part (code, jira, deploys, calendar, agents, alerts, teams, health, service)
                                                             (--profile: team defaults from a ViperTerm profile; tokens only here)
   dev-inbox guide                                           the inbox with the guide open (also /guide inside)
   dev-inbox doctor [--offline] [--json] [--copy]            what works, what is off, what to fix (--copy: redacted, for a bug report)
@@ -140,10 +140,10 @@ switch (command) {
       clock(),
     );
     local.close();
-    console.log(`desktop: ${cfg.desktop !== false ? 'sent' : 'off (dev-inbox wizard, step Alerts)'}`);
+    console.log(`desktop: ${cfg.desktop !== false ? 'sent' : 'off (dev-inbox wizard alerts)'}`);
     const t = r.teams?.[0];
-    console.log(`teams:   ${t ? `${t.state} · ${t.detail}` : cfg.teams?.webhook ? 'not sent' : 'not set up (dev-inbox wizard, step Alerts)'}`);
-    if (t?.state === 'accepted') console.log('         Check the channel: Teams Workflows does not report delivery.');
+    console.log(`teams:   ${t ? `${t.state} · ${t.detail}` : cfg.teams?.webhook ? 'not sent' : 'not set up (dev-inbox wizard teams)'}`);
+    if (t?.state === 'accepted') console.log('         Check your chat with Flow bot: Teams Workflows does not report delivery.');
     process.exit(r.errors.length ? 1 : 0);
   }
   case 'poll': {

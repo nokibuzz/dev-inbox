@@ -42,7 +42,8 @@ never opens a browser. To sign out: `dev-inbox logout microsoft`.
 
 ## Teams alerts (separate, outbound)
 
-Teams alerts do not need the app registration. They use a Teams **Workflows** webhook: in the channel or chat
-choose ⋯ → **Workflows** → **Post to a channel when a webhook request is received**, copy the URL, and paste it
-in `dev-inbox wizard` (step 6, Alerts). `dev-inbox alert test` sends a test card. "Accepted" means Teams
-Workflows took the request; check the channel to confirm delivery.
+Teams alerts do not need the app registration. They use a Teams **Workflows** webhook that posts to your
+**private chat with Flow bot**, so personal alerts never land in a group chat. In Teams: **Apps → Workflows →
+Create → "Send webhook alerts to a chat"**, set *Post as* to **Flow bot** and *Post in* to **Chat with Flow
+bot**, save, and copy the URL. Paste it in `dev-inbox wizard` (Alerts). `dev-inbox alert test` sends a test
+card. "Accepted" means Teams Workflows took the request; check the Flow bot chat to confirm delivery.

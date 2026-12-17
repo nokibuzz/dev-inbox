@@ -1,3 +1,4 @@
+import { cardCategory } from '../core/category.js';
 import type { InboxItem, SourceStats, TaskInfo } from '../core/item.js';
 import { refreshLocal } from '../local/refresh.js';
 import { basename } from 'node:path';
@@ -75,7 +76,7 @@ export const sessionMatches = (s: SessionRow, q: string) => [s.id, s.tool, s.tit
 export type InboxEvent =
   | { type: 'session'; id: string; kind: string; tool: string; where: string; state: string; waitingFor?: string; detail?: string; exitCode?: number; at: string }
   | { type: 'session.end'; id: string; at: string }
-  | { type: 'card.added' | 'card.changed'; id: string; bucket: Bucket; rule: string; reason: string; title: string; ref?: string; url?: string; kind?: string; task?: TaskInfo; at: string; synthetic?: boolean }
+  | { type: 'card.added' | 'card.changed'; id: string; bucket: Bucket; rule: string; reason: string; title: string; ref?: string; url?: string; kind?: string; category?: string; task?: TaskInfo; at: string; synthetic?: boolean }
   | { type: 'card.removed'; id: string; title: string; at: string }
   /** First line of the stream: who is talking, so a reader can check it understands the stream. */
   | { type: 'ready'; id: 'dev-inbox'; version: string; protocol: number; synthetic: boolean; configured: boolean; at: string }
@@ -118,7 +119,7 @@ export function diffTicks(prev: Tick | undefined, next: Tick): InboxEvent[] {
     const old = new Map(cardsOf(prev?.view ?? { buckets: { now: [], today: [], digest: [] } } as unknown as Visible).map((c) => [c.card.id, c]));
     for (const { card, bucket } of cardsOf(next.view)) {
       const o = old.get(card.id);
-      const body = { id: card.id, bucket, rule: card.verdict.ruleId, reason: card.verdict.reason, title: card.title, ref: card.lead.ref, url: card.lead.url, kind: card.lead.kind, ...(card.lead.task ? { task: card.lead.task } : {}), at };
+      const body = { id: card.id, bucket, rule: card.verdict.ruleId, reason: card.verdict.reason, title: card.title, ref: card.lead.ref, url: card.lead.url, kind: card.lead.kind, category: cardCategory(card), ...(card.lead.task ? { task: card.lead.task } : {}), at };
       if (!o) events.push({ type: 'card.added', ...body });
       // A task you edited (title, due, link) is a change too, even when its bucket stays.
       else if (o.bucket !== bucket || o.card.verdict.ruleId !== card.verdict.ruleId || (card.lead.kind === 'task' && (o.card.verdict.reason !== card.verdict.reason || o.card.title !== card.title || o.card.lead.url !== card.lead.url))) events.push({ type: 'card.changed', ...body });

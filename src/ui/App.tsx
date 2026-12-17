@@ -15,6 +15,7 @@ import { actionApplies, type CustomAction } from '../actions.js';
 import type { SessionInfo } from '../core/item.js';
 import { applyState, MemoryStore, snoozeUntil, snoozeUntilEvent, stateFor, type StateStore, type Visible } from '../store/state.js';
 import { KIND_LABEL, age, clock, fit } from './format.js';
+import { cardCategory } from '../core/category.js';
 import { ACTIONS, DEFAULT_KEYS, keyName, keysFor, type ActionId, type Binding } from './keys.js';
 import { THEMES, type Theme } from './theme.js';
 import type { InboxItem } from '../core/item.js';
@@ -231,7 +232,7 @@ export function App({
   const matchesFilter = (c: Card) => {
     if (!filter) return true;
     const f = filter.toLowerCase();
-    return [c.title, c.verdict.reason, c.lead.ref, c.lead.project, ...c.keys].some((t) => t?.toLowerCase().includes(f));
+    return [c.title, c.verdict.reason, c.lead.ref, c.lead.project, cardCategory(c), ...c.keys].some((t) => t?.toLowerCase().includes(f));
   };
 
   const rows: Row[] = [];
@@ -541,7 +542,10 @@ export function App({
   const start = Math.min(Math.max(0, selRow - Math.floor(height / 2)), Math.max(0, rows.length - height));
   const errors = result.stats.flatMap((s: SourceStats) => s.errors.map((e) => `${s.source}: ${e}`));
   // The reason is the point of the row: it gets room first, the title takes what is left.
-  const reasonWidth = Math.max(24, Math.min(56, width - 32));
+  // Where each card comes from (your board's name, Jira · other, GitLab…), when there is room for it.
+  const catWidth = width >= 90 ? Math.min(16, Math.max(8, ...[...view.buckets.now, ...view.buckets.today, ...view.buckets.digest].map((c) => cardCategory(c).length))) : 0;
+  // Kind (8) and category take their room, the title keeps at least ~30 columns, the reason gets the rest (≤ 56).
+  const reasonWidth = catWidth ? Math.max(24, Math.min(56, width - 10 - (catWidth + 1) - 30)) : Math.max(24, Math.min(56, width - 32));
 
   if (showHelp) {
     return (
@@ -673,7 +677,8 @@ export function App({
           const reason = showHidden ? `${whyHidden.get(card.id) ?? ''}: ${card.verdict.reason}` : card.verdict.reason;
           return (
             <Text key={`${row.card.id}`} inverse={isSel} wrap="truncate-end">
-              {isSel ? '›' : ' '} {fit(KIND_LABEL[card.lead.kind], 7)} {view.resurfaced.has(card.id) ? <Text color={theme.focus}>↺ </Text> : null}
+              {isSel ? '›' : ' '} {fit(KIND_LABEL[card.lead.kind], 7)} {catWidth ? <Text color={isSel ? undefined : theme.accent}>{fit(cardCategory(card), catWidth)} </Text> : null}
+              {view.resurfaced.has(card.id) ? <Text color={theme.focus}>↺ </Text> : null}
               {fit(reason, reasonWidth)} <Text dimColor={!isSel}>{card.title}</Text>
               {more > 0 ? <Text color={theme.accent}> +{more}</Text> : null}
             </Text>
@@ -685,7 +690,7 @@ export function App({
         {current && (
           <>
             <Text dimColor wrap="truncate-end">
-              {current.lead.ref ?? current.lead.id} · {age(current.lead.waiting?.since ?? current.lead.createdAt, at)} · rule {current.verdict.ruleId} ·{' '}
+              {cardCategory(current)} · {current.lead.ref ?? current.lead.id} · {age(current.lead.waiting?.since ?? current.lead.createdAt, at)} · rule {current.verdict.ruleId} ·{' '}
               {current.lead.url ?? current.lead.session?.detail ?? 'no link'}
             </Text>
             {healthOf(current) && (
