@@ -21,7 +21,8 @@ usage:
   dev-inbox status [--json|--xbar] [--config file]          one line for tmux, starship, Claude Code, or the menu bar
   dev-inbox run [--title name] -- <command> [args]          run a command and report it to the inbox
   dev-inbox wait <agent|job|card> [match] [--timeout 30m]   block until it happens; for scripts: wait agent api && say done
-  dev-inbox events [--text] [--local] [--initial]           stream changes as JSON lines (or text)
+  dev-inbox events [--text] [--local] [--initial] [--demo]  stream changes as JSON lines (or text); demo data only with --demo
+  dev-inbox task add|edit|done|rm|list                      your own tasks: priority, severity, due date, goal, link
   dev-inbox jump [match] [--dry-run]                        bring the waiting agent's terminal to the front
   dev-inbox poll [--config file]                            one headless poll that saves a snapshot (cron)
   dev-inbox daemon [--quiet]                                the inbox without a window: alerts, briefs, automations, health
@@ -73,6 +74,12 @@ switch (command) {
     console.log(setupText(rest[0]));
     break;
   }
+  case 'task':
+  case 'tasks': {
+    const { taskCommand } = await import('./commands/task.js');
+    process.exit(await taskCommand(rest, clock()));
+  }
+  // falls through (process.exit)
   case 'focus': {
     const { openLocal } = await import('./commands/common.js');
     const local = await openLocal();
@@ -169,7 +176,8 @@ switch (command) {
   case 'events': {
     const { loadConfig } = await import('./config.js');
     const { waitCommand, eventsCommand } = await import('./commands/watch.js');
-    const config = await loadConfig(option(rest, '--config'), { demo: rest.includes('--demo') });
+    // The stream shows demo data only when asked (--demo): ViperTerm's panel starts empty until Setup.
+    const config = await loadConfig(option(rest, '--config'), { demo: rest.includes('--demo'), noDemo: command === 'events' });
     process.exit(command === 'wait' ? await waitCommand(config, rest, clock) : await eventsCommand(config, rest, clock));
   }
   // falls through (process.exit)

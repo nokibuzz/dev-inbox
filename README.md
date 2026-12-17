@@ -65,7 +65,7 @@ same view every run).
 ## Set it up for real
 
 ```bash
-node dist/cli.js wizard    # step by step: Jira, GitLab, Teams/Outlook, alerts, agent hooks (also /wizard inside the inbox)
+node dist/cli.js wizard    # step by step: Jira, GitLab, Argo CD, calendar, alerts, health checks, agent hooks (also /wizard inside the inbox)
 node dist/cli.js wizard --profile team.viperterm-profile.json   # with your team's defaults (hosts, boards, groups)
 node dist/cli.js doctor    # what works (✓), what to fix (✗), what is off (–), not tested (? with --offline)
 node dist/cli.js doctor --copy   # the same, redacted (no hosts, e-mails, tokens, home path), for a bug report
@@ -91,8 +91,20 @@ reason (login rejected, board not found, rate limit, a sign-in page instead of t
 another token, keep the source off, or save it anyway. A Jira token rejected by the site is tried once more on the
 Atlassian API gateway, so classic and scoped tokens both work without a question.
 
+**Several Jira sites or boards, several Argo CD instances.** After the first Jira, the wizard offers another one
+and asks what to call it and each board ("Spring board", "Incident Management"). Cards then show that name. Argo CD
+works the same way: each instance gets a name ("Test cluster", "Prod") and its own token. The same Atlassian
+account can be reused for a second Jira on the same site.
+
+**Calendar (step 4).** Pick one or more: an Outlook or Google calendar link (ICS, no admin and no app registration),
+Google Calendar through MCP, or Teams/Outlook through Microsoft Graph. See [docs/calendar-ics.md](docs/calendar-ics.md).
+
+**Health checks (step 7).** Pick one or more: Grafana (Prometheus and Loki), Sentry, VictoriaLogs (with an optional
+personal access token and tenant), or an HTTP health endpoint.
+
 **Team defaults.** `--profile <file>` reads the `inbox` section of a ViperTerm team profile: Jira site and board
-ids, GitLab URL and groups, Microsoft tenant and app id. Press Enter to accept each default. Profiles never carry
+ids (one Jira or a list, each with a name), GitLab URL and groups, Argo CD instances, the VictoriaLogs URL,
+Microsoft tenant and app id. Press Enter to accept each default. Profiles never carry
 tokens: a profile with a token field is refused. In ViperTerm, **Setup** in the Inbox panel passes the active
 profile for you.
 
@@ -169,6 +181,8 @@ service for 15 minutes and compares it with the hour before:
 - **Error lines in Loki:** the same error with different numbers and ids counts as one. A line that was not
   there before the deploy is a lead.
 - **New Sentry issues** first seen after the deploy.
+- **Error lines in VictoriaLogs** (LogsQL), the same grouping as Loki. A personal access token is optional: it is
+  sent as a bearer token to the proxy in front of VictoriaLogs (vmauth or similar).
 - **An HTTP health endpoint**, if you give one.
 
 Then one desktop notification (demo data, **synthetic**):
@@ -226,6 +240,30 @@ The wizard fills in Spring Boot (Micrometer) queries and finds the datasource UI
   with `dev-inbox brief`.
 
 Dev Inbox records while the inbox, the daemon or `poll` runs. It does not invent a day it did not see.
+
+### Your tasks
+
+Work that lives in no tool: add it yourself, with a priority (P1–P4), a severity, a due date (and time), a goal, a
+link and a description. Tasks are stored on this machine (the local SQLite store), never sent anywhere.
+
+```bash
+dev-inbox task add "Write the payments runbook" --priority P2 --severity high --due "tomorrow 15:00" --goal "on-call can follow it"
+dev-inbox task list            # open tasks; --all with the done ones; --json for scripts
+dev-inbox task done 1a2b       # an id prefix of 3+ characters is enough; --undo opens it again
+dev-inbox task edit 1a2b --due +2d
+dev-inbox task rm 1a2b
+```
+
+`--due` takes `2026-12-19`, `2026-12-19 15:00`, `today`, `tomorrow 9:30`, `17:00`, `+2d`, `+3h`, `+30m`. Overdue or
+due within the hour (or P1/critical and due today) goes to *needs you now*; due today, or P1/P2 without a date, to
+*today*; the rest to the digest. In ViperTerm, **+ Task** in the Inbox panel does the same (`task add --stdin
+--json`: the form's fields go in as JSON, never through the shell).
+
+### Meetings from your calendar
+
+Today's meetings show from any calendar source, and a meeting starting soon is a desktop alert (once), also when
+only the daemon runs. Cancelled meetings, all-day events and meetings you declined are left out. A Teams, Zoom,
+Meet or Webex link in the invite opens with the card.
 
 ### Alerts when the inbox is closed
 
@@ -331,12 +369,15 @@ is in `DEV_INBOX_*` environment variables.
 | Source | How | Status |
 |---|---|---|
 | GitLab (REST, default) | GitLab REST API, personal access token (`read_api`). My MRs, assigned, waiting for my review (reviewer assignment plus approvals), CI, deploy follow-through | Built, tested against a fake GitLab server; **not tested on a real server yet** |
-| Jira (REST, default) | Jira Cloud REST API, personal API token (classic or scoped). Assigned to me, approvals, and your boards (board filter, open sprint, columns) | Built, tested against a fake Jira server; **not tested on a real site yet** |
+| Jira (REST, default) | Jira Cloud REST API, personal API token (classic or scoped). Assigned to me, approvals, and your boards (board filter, open sprint, columns). Several sites or boards, each with your name for it | Built, tested against a fake Jira server; **not tested on a real site yet** |
 | Teams, Outlook | Microsoft Graph, delegated read-only scopes, device code sign-in. Teams mentions and 1:1 messages, unread mail, today's meetings. Needs an app registration by your admin: [docs/microsoft.md](docs/microsoft.md) | Built, tested against a fake Graph server; **not tested with a real tenant yet** |
 | Teams alerts | Teams Workflows webhook (outbound only) | Built, tested against a fake endpoint; **not tested with a real flow yet** |
 | GitLab (MCP) | Official GitLab MCP server (`/api/v4/mcp`), personal access token | Older option, still supported. The wizard offers to switch to REST |
 | Jira (MCP) | Atlassian Rovo MCP server, API token (your admin must allow it) | Older option, still supported. The wizard offers "Switch to Jira REST" |
-| Argo CD | `argocd-mcp` (read-only mode), API token | Built, **not tested on a real server** |
+| Argo CD | `argocd-mcp` (read-only mode), API token. Several instances, each with a name shown on cards | Built, **not tested on a real server** |
+| Calendar link (ICS) | The ICS link Outlook or Google publishes for your calendar, read with one GET. Recurring meetings and time zones through ical.js | Built, tested with a synthetic calendar and a fake server; **not tested with a real Outlook link yet** |
+| VictoriaLogs | LogsQL HTTP API (`/select/logsql/query`, `stats_query`), optional bearer token, `AccountID`/`ProjectID` tenant | Built, tested against a fake server; **not tested with a real VictoriaLogs yet** |
+| Your tasks | Local, `dev-inbox task` | Working |
 | Google Calendar | Official Calendar MCP server, OAuth (your own Google Cloud client, read-only scopes) | Built, tested against a fake OAuth server only |
 | GitHub | Official GitHub MCP server, notifications only | Experimental |
 | Claude Code | `claude agents --json` (no setup) plus optional hooks, local | Working (session list tested on 2.1.346) |
@@ -436,10 +477,11 @@ Design decisions are in [docs/adr](docs/adr).
 | `demo` | 40-second scripted preview |
 | `run -- <cmd>` | Run a command and report it |
 | `wait <agent\|job\|card>` | Block until it happens |
-| `events` | Stream changes as JSON lines (`--text` for people) |
+| `events` | Stream changes as JSON lines (`--text` for people). Without a setup it stays empty (`ready` says `configured: false`); `--demo` streams synthetic cards |
 | `jump [match]` | Bring an agent's terminal to the front |
 | `status` | One line for status bars (`--xbar` for the menu bar) |
 | `focus [min\|off]` | Start or stop focus |
+| `task add\|list\|done\|edit\|rm\|show` | Your own tasks (`--json`, `--stdin` for scripts and ViperTerm) |
 | `poll` | One headless poll (cron, launchd) |
 | `daemon` | The inbox without a window: alerts, briefs, automations, health checks |
 | `alert test` | Send a test desktop alert |
@@ -483,7 +525,10 @@ the synthetic data.
   with rules only, 5/5 with Opus 5.5, $0.019 per correct answer)
 - ✅ Jira and GitLab over REST (personal tokens, boards, review state from approvals), Teams alerts (Workflows
   webhook), Teams and Outlook through Microsoft Graph, team defaults from a ViperTerm profile
-- Next: test against real Jira, GitLab, Microsoft 365, Argo CD, Google Calendar, Grafana and Sentry
+- ✅ Your own tasks (priority, severity, due date, goal), calendar by ICS link with meeting alerts, several Jira
+  and Argo CD instances with names, VictoriaLogs health checks, demo only on request in `events`
+- Next: test against real Jira, GitLab, Microsoft 365, Argo CD, Google Calendar, Outlook ICS, Grafana, Sentry and
+  VictoriaLogs
 - Learned suggestions from what you mark done or snooze; plain-language rules
 - GIF, `npx` release
 - Later, as its own project: a terminal app with the inbox and agent status built in

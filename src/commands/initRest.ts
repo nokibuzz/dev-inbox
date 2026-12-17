@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expandEnvValue } from '../config.js';
-import { gitlabRestSource, graphSource, jiraRestSource } from '../sources/catalog.js';
+import { argocdSource, gitlabRestSource, graphSource, icsHttps, icsSource, jiraRestSource, nth } from '../sources/catalog.js';
 import type { SourceConfig } from '../sources/types.js';
 import { postTeams, teamsPayload, validWebhook } from '../teams.js';
 import { checkSource, type Check } from './doctor.js';
@@ -14,9 +14,22 @@ import type { Ask } from './initHealth.js';
 export interface InboxDefaults {
   /** The profile's name, shown once. */
   profile?: string;
-  jira?: { site?: string; boards?: Array<{ id: number; name?: string }>; approvalStatuses?: string[] };
+  jira?: JiraDefaults;
+  /** Every Jira in the profile (another site, or the same site under another name); `jira` is the first. */
+  jiras?: JiraDefaults[];
   gitlab?: { url?: string; groups?: string[]; projects?: string[] };
+  /** Argo CD instances, each with your name for it ("Test cluster", "Prod"). */
+  argocd?: Array<{ label?: string; url: string; search?: string }>;
+  /** VictoriaLogs for the health checks: the UI or API URL, and the field that names a service. */
+  victorialogs?: { url?: string; serviceField?: string };
   microsoft?: { tenant?: string; clientId?: string; teams?: boolean; mail?: boolean; calendar?: boolean };
+}
+
+export interface JiraDefaults {
+  label?: string;
+  site?: string;
+  boards?: Array<{ id: number; name?: string }>;
+  approvalStatuses?: string[];
 }
 
 type Print = (s: string) => void;
@@ -33,17 +46,26 @@ export function readInboxDefaults(file: string): InboxDefaults | { error: string
   const inbox = (p.inbox ?? raw) as Record<string, Record<string, unknown> | undefined>;
   const strs = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim()) : undefined);
   const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
-  const boards = Array.isArray(inbox.jira?.boards)
-    ? (inbox.jira!.boards as unknown[]).flatMap((b) => {
-        const o = (typeof b === 'number' ? { id: b } : b) as { id?: unknown; name?: unknown };
-        const id = Number(o?.id);
-        return Number.isInteger(id) && id > 0 ? [{ id, ...(str(o.name) ? { name: str(o.name) } : {}) }] : [];
-      })
-    : undefined;
+  const boardsOf = (j: Record<string, unknown>) =>
+    Array.isArray(j.boards)
+      ? (j.boards as unknown[]).flatMap((b) => {
+          const o = (typeof b === 'number' ? { id: b } : b) as { id?: unknown; name?: unknown };
+          const id = Number(o?.id);
+          return Number.isInteger(id) && id > 0 ? [{ id, ...(str(o.name) ? { name: str(o.name) } : {}) }] : [];
+        })
+      : undefined;
   if (secretKeys(inbox).length) return { error: 'the profile has a token, password or secret field: tokens belong only in the wizard, never in a profile' };
+  // "jira" is one Jira or a list of them; "argocd" one instance or a list.
+  const asList = (v: unknown) => (Array.isArray(v) ? v : v && typeof v === 'object' ? [v] : []) as Array<Record<string, unknown>>;
+  const jiras = asList(inbox.jira).map((j): JiraDefaults => ({ ...(str(j.label) ? { label: str(j.label) } : {}), site: str(j.site), boards: boardsOf(j), approvalStatuses: strs(j.approvalStatuses) }));
+  const argocd = asList(inbox.argocd).flatMap((a) => (str(a.url) ? [{ url: str(a.url)!, ...(str(a.label) ? { label: str(a.label) } : {}), ...(str(a.search) ? { search: str(a.search) } : {}) }] : []));
+  const vl = inbox.victorialogs as Record<string, unknown> | undefined;
   return {
     profile: str(p.name),
-    jira: inbox.jira ? { site: str(inbox.jira.site), boards, approvalStatuses: strs(inbox.jira.approvalStatuses) } : undefined,
+    jira: jiras[0],
+    ...(jiras.length ? { jiras } : {}),
+    ...(argocd.length ? { argocd } : {}),
+    ...(vl && typeof vl === 'object' ? { victorialogs: { url: str(vl.url), serviceField: str(vl.serviceField) } } : {}),
     gitlab: inbox.gitlab ? { url: str(inbox.gitlab.url), groups: strs(inbox.gitlab.groups), projects: strs(inbox.gitlab.projects) } : undefined,
     microsoft: inbox.microsoft
       ? { tenant: str(inbox.microsoft.tenant), clientId: str(inbox.microsoft.clientId), teams: inbox.microsoft.teams !== false, mail: inbox.microsoft.mail !== false, calendar: inbox.microsoft.calendar !== false }
@@ -113,37 +135,134 @@ export async function fetchCloudId(siteUrl: string): Promise<string | undefined>
   }
 }
 
-export async function jiraRestStep(p: Ask, d: InboxDefaults['jira'], current: SourceConfig | undefined, secrets: Record<string, string>, print: Print, dim: (s: string) => string): Promise<SourceConfig | undefined> {
-  const opts = (current?.options ?? {}) as { siteUrl?: string; boards?: Array<{ id: number; name?: string }>; approvalStatuses?: string[] };
+/**
+ * One Jira. `n` > 0 is another one (jira-2…): another site, or the same site under another name
+ * ("Incident Management"). It can reuse the first one's Atlassian login: one API token works on every
+ * site of the account.
+ */
+export async function jiraRestStep(
+  p: Ask,
+  d: InboxDefaults['jira'],
+  current: SourceConfig | undefined,
+  secrets: Record<string, string>,
+  print: Print,
+  dim: (s: string) => string,
+  o: { n?: number } = {},
+): Promise<SourceConfig | undefined> {
+  const opts = (current?.options ?? {}) as { siteUrl?: string; label?: string; boards?: Array<{ id: number; name?: string }>; approvalStatuses?: string[] };
+  const n = o.n ?? 0;
+  const ids = nth('jira', 'JIRA_AUTH', n);
+  const label = (await p.ask(`Name for this Jira ${dim('(shown on cards when you have more than one; Enter for none)')}`, d?.label ?? opts.label ?? '')) || undefined;
   const site = withHttps(await p.ask('Jira site', d?.site ?? opts.siteUrl ?? 'your-company.atlassian.net'));
   const cloudId = await fetchCloudId(site);
   const boardDefault = (d?.boards ?? opts.boards ?? []).map((b) => b.id).join(', ');
-  const boardIds = list(await p.ask(`Board ids ${dim('(from the board URL …/boards/<id>; comma separated, Enter for none)')}`, boardDefault)).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+  const boardIds = list(await p.ask(`Board ids ${dim('(from the board URL …/boards/<id>; comma separated, Enter for none)')}`, boardDefault)).map(Number).filter((x) => Number.isInteger(x) && x > 0);
   const named = new Map((d?.boards ?? opts.boards ?? []).map((b) => [b.id, b.name]));
-  const boards = boardIds.map((id) => ({ id, ...(named.get(id) ? { name: named.get(id) } : {}) }));
+  const boards: Array<{ id: number; name?: string }> = [];
+  for (const id of boardIds) {
+    // Your name for the board is what its cards show: "Spring board", "Incident Management board".
+    const name = await p.ask(`  Name for board ${id} ${dim("(shown on its cards; Enter: Jira's name)")}`, named.get(id) ?? '');
+    boards.push({ id, ...(name ? { name } : {}) });
+  }
   const approvalStatuses = (await p.ask('Status that means "waiting for my approval"', (d?.approvalStatuses ?? opts.approvalStatuses ?? ['Awaiting Approval']).join(', ')))
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  const email = await p.ask('Your Atlassian e-mail');
-  print(dim('  Create an API token: https://id.atlassian.com/manage-profile/security/api-tokens  (classic or scoped; Dev Inbox only reads)'));
+  // Another Jira can use the first one's login (the same Atlassian account).
+  let shared = n > 0 && Boolean(secrets.JIRA_AUTH || process.env.JIRA_AUTH) && (await p.yes('Same Atlassian account as your first Jira?', true));
+  let email = '';
+  const envOf = () => (shared ? 'JIRA_AUTH' : ids.envName);
+  const make = (gateway = false) => jiraRestSource({ id: ids.id, envName: envOf(), label, siteUrl: site, cloudId, gateway, boards, approvalStatuses });
   for (;;) {
-    const token = await p.secret('Atlassian API token');
-    if (email && token) secrets.JIRA_AUTH = Buffer.from(`${email}:${token}`).toString('base64');
-    else if (!process.env.JIRA_AUTH) return { ...jiraRestSource({ siteUrl: site, cloudId, boards, approvalStatuses }), enabled: false };
-    const classic = jiraRestSource({ siteUrl: site, cloudId, boards, approvalStatuses });
+    if (!shared && !email) {
+      email = await p.ask('Your Atlassian e-mail');
+      print(dim('  Create an API token: https://id.atlassian.com/manage-profile/security/api-tokens  (classic or scoped; Dev Inbox only reads)'));
+    }
+    const token = shared ? '' : await p.secret('Atlassian API token');
+    if (email && token) secrets[envOf()] = Buffer.from(`${email}:${token}`).toString('base64');
+    else if (!secrets[envOf()] && !process.env[envOf()]) return { ...make(), enabled: false };
+    const classic = make();
     let c = await testNow(classic, secrets, print);
     if (c.state === 'ok') return classic;
     // A scoped token is rejected by the site but works on the API gateway with the cloud id.
     if (/\b401\b/.test(c.detail) && cloudId) {
       print(dim('  Trying the API gateway (scoped tokens)…'));
-      const gateway = jiraRestSource({ siteUrl: site, cloudId, gateway: true, boards, approvalStatuses });
+      const gateway = make(true);
       c = await testNow(gateway, secrets, print);
       if (c.state === 'ok') return gateway;
+    }
+    if (shared) {
+      if (!(await p.yes('  Use another Atlassian account for this Jira?', true))) return { ...classic, enabled: false };
+      shared = false;
+      continue;
     }
     const next = await afterFail(p);
     if (next === 'off') return { ...classic, enabled: false };
     if (next === 'save') return classic;
+  }
+}
+
+/** Argo CD instances: each with a name, a URL and its own token (read-only account). */
+export async function argocdStep(p: Ask, d: InboxDefaults['argocd'], current: SourceConfig[], secrets: Record<string, string>, print: Print, dim: (s: string) => string): Promise<SourceConfig[]> {
+  const out: SourceConfig[] = [];
+  const known = d?.length ? d : current.map((s) => ({ url: String((s.options as { uiUrl?: string })?.uiUrl ?? ''), label: (s.options as { label?: string })?.label, search: (s.options as { search?: string })?.search }));
+  print(dim('  More than one Argo CD (test and prod clusters)? Add each one with its own name; cards show the name.'));
+  print(dim('  Token per instance: argocd account generate-token (a read-only account is enough).'));
+  for (let n = 0; ; n++) {
+    const k = known[n];
+    if (n > 0 && !(await p.yes(`Add ${k ? `"${k.label ?? k.url}"` : 'another Argo CD'}?`, Boolean(k)))) break;
+    const url = withHttps(await p.ask(`Argo CD URL${n ? ` (#${n + 1})` : ''}`, k?.url || 'https://argocd.your-company.com'));
+    const label = (await p.ask('Name for it (shown on cards)', k?.label ?? '')) || undefined;
+    const search = (await p.ask('Only apps whose name contains (optional, e.g. -prod)', k?.search ?? '')) || undefined;
+    const ids = nth('argocd', 'ARGOCD_TOKEN', n);
+    const token = await p.secret(`Token for ${label ?? url}`);
+    if (token) secrets[ids.envName] = token;
+    const s = argocdSource({ id: ids.id, envName: ids.envName, baseUrl: url, label, search });
+    const has = Boolean(token || process.env[ids.envName]);
+    out.push(has ? s : { ...s, enabled: false });
+    if (!has) print(dim(`  No token: ${label ?? url} saved, turned off. Later: dev-inbox wizard, or ${ids.envName} in secrets.env and dev-inbox source ${ids.id} on`));
+  }
+  return out;
+}
+
+/**
+ * A calendar from its secret ICS link (Outlook, Teams, Google, Apple). No admin and no sign-in.
+ * The link goes to secrets.env; it is fetched once to check it really is a calendar.
+ */
+export async function icsStep(p: Ask, had: boolean, secrets: Record<string, string>, print: Print, dim: (s: string) => string, deps: { fetch?: typeof fetch } = {}): Promise<SourceConfig | undefined | 'keep'> {
+  if (had && !(await p.yes('A calendar link is set up. Replace it?', false))) return 'keep';
+  print(dim('  Outlook / Teams: outlook.office.com → Settings → Calendar → Shared calendars → Publish a calendar'));
+  print(dim('    → pick your calendar, "Can view all details" → Publish → copy the ICS link (not HTML).'));
+  print(dim('    If Publish is missing, your admin turned it off: use "Teams and Outlook" sign-in instead.'));
+  print(dim('  Google: Calendar settings → your calendar → "Secret address in iCal format".'));
+  print(dim('  Anyone with the link can read the calendar: it is kept in secrets.env (mode 600), never in config.json.'));
+  for (;;) {
+    const raw = await p.secret('Calendar ICS link');
+    if (!raw) return undefined;
+    const url = icsHttps(raw);
+    if (!/^https:\/\/\S+$/i.test(url)) {
+      print('  ✗ That is not an https or webcal link.');
+      continue;
+    }
+    print('  Testing…');
+    let problem: string | undefined;
+    let count = 0;
+    try {
+      const res = await (deps.fetch ?? fetch)(url, { headers: { Accept: 'text/calendar, */*' }, signal: AbortSignal.timeout(20_000) });
+      const text = await res.text();
+      if (!res.ok) problem = `HTTP ${res.status}`;
+      else if (!/BEGIN:VCALENDAR/i.test(text)) problem = 'the link did not return a calendar (an HTML page? use the ICS link)';
+      else count = (text.match(/BEGIN:VEVENT/gi) ?? []).length;
+    } catch (err) {
+      problem = err instanceof Error ? err.message.slice(0, 120) : String(err);
+    }
+    print(problem ? `  ✗ ${problem}` : `  ✓ Calendar read: ${count} event${count === 1 ? '' : 's'} in the file`);
+    if (problem && (await p.yes('  Try another link?', true))) continue;
+    if (problem && !(await p.yes('  Save it anyway?', false))) return undefined;
+    secrets.CALENDAR_ICS_URL = url;
+    const label = (await p.ask('Name for this calendar (shown on cards; Enter for none)', 'Outlook')) || undefined;
+    const email = (await p.ask('Your e-mail in that calendar (meetings you declined are hidden; Enter to skip)')) || undefined;
+    return icsSource({ label, email });
   }
 }
 

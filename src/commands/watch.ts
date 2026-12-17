@@ -1,10 +1,11 @@
-import type { InboxItem, SourceStats } from '../core/item.js';
+import type { InboxItem, SourceStats, TaskInfo } from '../core/item.js';
 import { refreshLocal } from '../local/refresh.js';
 import { basename } from 'node:path';
 import { triageOptionsOf, type AppConfig } from '../config.js';
 import type { Bucket } from '../core/rules.js';
 import { triage, type Card } from '../core/triage.js';
 import { isLive, sessionItems, where, type SessionRow } from '../local/sessions.js';
+import { TaskList, taskItems } from '../local/tasks.js';
 import { connectSources, pollAll, type PollResult } from '../sources/runner.js';
 import { applyState, type Visible } from '../store/state.js';
 import { openLocal, openState } from './common.js';
@@ -45,7 +46,7 @@ export async function* watch(
       const sessions = local.sessions().filter((s) => isLive(s, at));
       const view =
         opts.withSources && result && state
-          ? applyState(triage([...result.items, ...sessionItems(sessions), ...(opts.extraItems?.() ?? [])], at, undefined, triageOptionsOf(config)), state.list(), at)
+          ? applyState(triage([...result.items, ...sessionItems(sessions), ...taskItems(new TaskList(local).all()), ...(opts.extraItems?.() ?? [])], at, undefined, triageOptionsOf(config)), state.list(), at)
           : undefined;
       yield { at, sessions, view, stats: result?.stats, polled };
       await new Promise((r) => setTimeout(r, opts.localMs ?? 2000));
@@ -57,7 +58,16 @@ export async function* watch(
   }
 }
 
-const cardsOf = (view: Visible) => (['now', 'today', 'digest'] as const).flatMap((bucket) => view.buckets[bucket].map((card) => ({ card, bucket })));
+/**
+ * Cards in the stream: the buckets, plus today's meetings that have not ended (meetings sit beside the
+ * buckets in the TUI; a reader such as ViperTerm shows them as cards: "Starts in 10 min").
+ */
+const cardsOf = (view: Visible) => [
+  ...(['now', 'today', 'digest'] as const).flatMap((bucket) => view.buckets[bucket].map((card) => ({ card, bucket }))),
+  ...(view.meetings ?? [])
+    .filter((m) => m.verdict.ruleId === 'meeting-soon' || m.verdict.ruleId === 'meeting-today')
+    .map((m) => ({ card: { id: `meeting:${m.item.id}`, lead: m.item, verdict: m.verdict, items: [{ item: m.item, verdict: m.verdict }], keys: m.item.keys, title: m.item.title } as unknown as Card, bucket: m.verdict.bucket })),
+];
 
 export const cardMatches = (card: Card, q: string) => [card.title, card.verdict.reason, card.lead.ref, card.id, ...card.keys].some((t) => t?.toLowerCase().includes(q.toLowerCase()));
 export const sessionMatches = (s: SessionRow, q: string) => [s.id, s.tool, s.title, s.command, s.cwd ? basename(s.cwd) : undefined].some((t) => t?.toLowerCase().includes(q.toLowerCase()));
@@ -65,10 +75,10 @@ export const sessionMatches = (s: SessionRow, q: string) => [s.id, s.tool, s.tit
 export type InboxEvent =
   | { type: 'session'; id: string; kind: string; tool: string; where: string; state: string; waitingFor?: string; detail?: string; exitCode?: number; at: string }
   | { type: 'session.end'; id: string; at: string }
-  | { type: 'card.added' | 'card.changed'; id: string; bucket: Bucket; rule: string; reason: string; title: string; ref?: string; url?: string; at: string; synthetic?: boolean }
+  | { type: 'card.added' | 'card.changed'; id: string; bucket: Bucket; rule: string; reason: string; title: string; ref?: string; url?: string; kind?: string; task?: TaskInfo; at: string; synthetic?: boolean }
   | { type: 'card.removed'; id: string; title: string; at: string }
   /** First line of the stream: who is talking, so a reader can check it understands the stream. */
-  | { type: 'ready'; id: 'dev-inbox'; version: string; protocol: number; synthetic: boolean; at: string }
+  | { type: 'ready'; id: 'dev-inbox'; version: string; protocol: number; synthetic: boolean; configured: boolean; at: string }
   /** A source's health after a poll: ok, or the error that kept its cards from loading. */
   | { type: 'source'; id: string; ok: boolean; error?: string; stale?: boolean; items: number; at: string };
 
@@ -108,9 +118,10 @@ export function diffTicks(prev: Tick | undefined, next: Tick): InboxEvent[] {
     const old = new Map(cardsOf(prev?.view ?? { buckets: { now: [], today: [], digest: [] } } as unknown as Visible).map((c) => [c.card.id, c]));
     for (const { card, bucket } of cardsOf(next.view)) {
       const o = old.get(card.id);
-      const body = { id: card.id, bucket, rule: card.verdict.ruleId, reason: card.verdict.reason, title: card.title, ref: card.lead.ref, url: card.lead.url, at };
+      const body = { id: card.id, bucket, rule: card.verdict.ruleId, reason: card.verdict.reason, title: card.title, ref: card.lead.ref, url: card.lead.url, kind: card.lead.kind, ...(card.lead.task ? { task: card.lead.task } : {}), at };
       if (!o) events.push({ type: 'card.added', ...body });
-      else if (o.bucket !== bucket || o.card.verdict.ruleId !== card.verdict.ruleId) events.push({ type: 'card.changed', ...body });
+      // A task you edited (title, due, link) is a change too, even when its bucket stays.
+      else if (o.bucket !== bucket || o.card.verdict.ruleId !== card.verdict.ruleId || (card.lead.kind === 'task' && (o.card.verdict.reason !== card.verdict.reason || o.card.title !== card.title || o.card.lead.url !== card.lead.url))) events.push({ type: 'card.changed', ...body });
       old.delete(card.id);
     }
     for (const { card } of old.values()) events.push({ type: 'card.removed', id: card.id, title: card.title, at });
@@ -155,7 +166,7 @@ export async function eventsCommand(config: AppConfig, args: string[], now: () =
   let lastStats: SourceStats[] | undefined;
   if (!text) {
     const { VERSION, EVENTS_PROTOCOL } = await import('../version.js');
-    console.log(JSON.stringify({ type: 'ready', id: 'dev-inbox', version: VERSION, protocol: EVENTS_PROTOCOL, synthetic: Boolean(config.synthetic), at: now().toISOString() }));
+    console.log(JSON.stringify({ type: 'ready', id: 'dev-inbox', version: VERSION, protocol: EVENTS_PROTOCOL, synthetic: Boolean(config.synthetic), configured: !config.unconfigured, at: now().toISOString() }));
   }
   for await (const tick of watch(config, { now, withSources, signal: controller.signal })) {
     // The first tick is the baseline: nothing is reported, unless --initial reports it as "added".

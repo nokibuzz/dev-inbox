@@ -60,6 +60,7 @@ export const INTEGRATIONS: Integration[] = [
     label: 'Jira',
     feature: 'assigned tickets, approvals and your board',
     matches: (s) => s.type === 'jira' || s.type === 'jira-rest',
+    matchesId: (id) => /^jira(-\d+)?$/.test(id),
     tools: (s) => (s.type === 'jira-rest' ? [] : ['searchJiraIssuesUsingJql']),
   },
   {
@@ -67,6 +68,7 @@ export const INTEGRATIONS: Integration[] = [
     label: 'Argo CD',
     feature: 'deploy health after merge',
     matches: (s) => s.type === 'argocd',
+    matchesId: (id) => /^argocd(-\d+)?$/.test(id),
     tools: () => ['list_applications'],
   },
   {
@@ -76,6 +78,14 @@ export const INTEGRATIONS: Integration[] = [
     matches: (s) => s.type === 'declarative' && /calendar/i.test(s.id),
     matchesId: (id) => /calendar/i.test(id),
     tools: (s) => ((s.options?.calls ?? []) as DeclarativeCall[]).map((c) => c.tool),
+  },
+  {
+    id: 'calendar-ics',
+    label: 'Calendar (ICS link)',
+    feature: 'meetings from an Outlook, Teams or Google calendar link, with reminders',
+    matches: (s) => s.type === 'ics',
+    matchesId: (id) => /^ics|calendar-ics/i.test(id),
+    tools: () => [],
   },
   {
     id: 'microsoft',
@@ -112,11 +122,17 @@ export const gitlabRestSource = (baseUrl: string, o: { groups?: string[]; projec
  * Jira REST with a personal Atlassian API token (Basic e-mail:token). A classic token calls the site;
  * a scoped token calls the API gateway https://api.atlassian.com/ex/jira/<cloudId>.
  */
-export const jiraRestSource = (o: { siteUrl: string; cloudId?: string; gateway?: boolean; boards?: Array<{ id: number; name?: string }>; approvalStatuses?: string[] }): SourceConfig => ({
-  id: 'jira',
+export const jiraRestSource = (o: { siteUrl: string; cloudId?: string; gateway?: boolean; boards?: Array<{ id: number; name?: string }>; approvalStatuses?: string[]; id?: string; label?: string; envName?: string }): SourceConfig => ({
+  id: o.id ?? 'jira',
   type: 'jira-rest',
-  server: { transport: 'rest', baseUrl: o.gateway && o.cloudId ? `https://api.atlassian.com/ex/jira/${o.cloudId}` : o.siteUrl.replace(/\/+$/, ''), headers: { Authorization: 'Basic ${JIRA_AUTH}' } },
-  options: { siteUrl: o.siteUrl.replace(/\/+$/, ''), ...(o.cloudId ? { cloudId: o.cloudId } : {}), ...(o.boards?.length ? { boards: o.boards } : {}), ...(o.approvalStatuses?.length ? { approvalStatuses: o.approvalStatuses } : {}) },
+  server: { transport: 'rest', baseUrl: o.gateway && o.cloudId ? `https://api.atlassian.com/ex/jira/${o.cloudId}` : o.siteUrl.replace(/\/+$/, ''), headers: { Authorization: `Basic \${${o.envName ?? 'JIRA_AUTH'}}` } },
+  options: {
+    siteUrl: o.siteUrl.replace(/\/+$/, ''),
+    ...(o.label ? { label: o.label } : {}),
+    ...(o.cloudId ? { cloudId: o.cloudId } : {}),
+    ...(o.boards?.length ? { boards: o.boards } : {}),
+    ...(o.approvalStatuses?.length ? { approvalStatuses: o.approvalStatuses } : {}),
+  },
 });
 
 /** Microsoft Graph (Teams, Outlook) with a public-client app registration and device code sign-in. */
@@ -126,6 +142,20 @@ export const graphSource = (o: { tenant: string; clientId: string; teams?: boole
   server: { transport: 'rest', baseUrl: 'https://graph.microsoft.com/v1.0', microsoft: { tenant: o.tenant, clientId: o.clientId, scopes: GRAPH_SCOPES } },
   options: { teams: { enabled: o.teams !== false }, mail: { enabled: o.mail !== false }, calendar: { enabled: o.calendar !== false } },
 });
+
+/**
+ * A calendar from its secret ICS link. The link is the access: it stays in secrets.env under `envName`.
+ * webcal:// links are fetched over https.
+ */
+export const icsSource = (o: { id?: string; envName?: string; label?: string; email?: string }): SourceConfig => ({
+  id: o.id ?? 'calendar-ics',
+  type: 'ics',
+  server: { transport: 'rest', baseUrl: `\${${o.envName ?? 'CALENDAR_ICS_URL'}}`, timeoutMs: 20_000 },
+  options: { ...(o.label ? { label: o.label } : {}), ...(o.email ? { email: o.email } : {}) },
+});
+
+/** Outlook shows webcal:// for subscriptions; the same link works over https. */
+export const icsHttps = (url: string) => url.trim().replace(/^webcals?:\/\//i, 'https://');
 
 export const githubSource = (): SourceConfig => ({
   id: 'github',
@@ -147,17 +177,24 @@ export const jiraSource = (o: { siteUrl: string; cloudId: string; approvalStatus
  */
 export const ARGOCD_MCP_PACKAGE = 'argocd-mcp@0.9.0';
 
-export const argocdSource = (o: { baseUrl: string; search?: string }): SourceConfig => ({
-  id: 'argocd',
+/**
+ * One Argo CD instance. Several instances (test and prod clusters) are several sources: argocd, argocd-2…
+ * each with its own label, shown on cards ("Test cluster", "Prod"), and its own token variable.
+ */
+export const argocdSource = (o: { baseUrl: string; search?: string; id?: string; label?: string; envName?: string }): SourceConfig => ({
+  id: o.id ?? 'argocd',
   type: 'argocd',
   server: {
     transport: 'stdio',
     command: 'npx',
     args: ['-y', ARGOCD_MCP_PACKAGE, 'stdio'],
-    env: { ARGOCD_BASE_URL: o.baseUrl, ARGOCD_API_TOKEN: '${ARGOCD_TOKEN}', MCP_READ_ONLY: 'true' },
+    env: { ARGOCD_BASE_URL: o.baseUrl, ARGOCD_API_TOKEN: `\${${o.envName ?? 'ARGOCD_TOKEN'}}`, MCP_READ_ONLY: 'true' },
   },
-  options: { uiUrl: o.baseUrl, ...(o.search ? { search: o.search } : {}) },
+  options: { uiUrl: o.baseUrl, ...(o.search ? { search: o.search } : {}), ...(o.label ? { label: o.label } : {}) },
 });
+
+/** Source id and token variable for the n-th instance of a kind (0-based): jira, jira-2 · JIRA_AUTH, JIRA_AUTH_2. */
+export const nth = (base: string, env: string, n: number) => ({ id: n ? `${base}-${n + 1}` : base, envName: n ? `${env}_${n + 1}` : env });
 
 /** Read-only scopes. They replace whatever the server lists, so Dev Inbox cannot write to your calendar. */
 export const GOOGLE_CALENDAR_SCOPES = ['https://www.googleapis.com/auth/calendar.events.readonly', 'https://www.googleapis.com/auth/calendar.calendarlist.readonly'];

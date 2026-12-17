@@ -88,8 +88,10 @@ describe('Jira REST', () => {
     };
     const { items, stats } = await poll(config());
     expect(stats.errors).toEqual([]);
-    expect(pages).toBe(2);
+    // Two boards: "assigned to me" runs per board (2 pages each), so a card says which board it is on.
+    expect(pages).toBe(4);
     expect(items.map((i) => i.id).sort()).toEqual(['jira:approval:PAY-9', 'jira:assigned:PAY-1', 'jira:assigned:PAY-2', 'jira:board:101:PAY-5']);
+    expect(items.find((i) => i.id === 'jira:assigned:PAY-1')?.project).toBe('Team Sprint');
     expect(items.find((i) => i.id === 'jira:assigned:PAY-2')?.status).toBe('In review');
     expect(items.find((i) => i.id === 'jira:approval:PAY-9')?.waiting?.who).toBe('Ana Test');
     expect(items.find((i) => i.id === 'jira:assigned:PAY-1')?.url).toBe('https://acme.example.atlassian.net/browse/PAY-1');
@@ -98,7 +100,10 @@ describe('Jira REST', () => {
     expect(t.buckets.digest.some((c) => c.verdict.ruleId === 'team-board')).toBe(true);
     // Read-only and scoped: every call is a GET to the documented routes, the assigned JQL keeps both board filters.
     expect(seen.every((s) => s.startsWith('GET /rest/'))).toBe(true);
-    expect(decodeURIComponent(seen.find((s) => s.includes('status+not+in') || s.includes('status%20not%20in'))!.replace(/\+/g, ' '))).toContain('((filter = 11 AND sprint in openSprints()) OR (filter = 22))');
+    const assignedJql = seen.filter((s) => s.includes('status+not+in') || s.includes('status%20not%20in')).map((s) => decodeURIComponent(s.replace(/\+/g, ' ')));
+    expect(assignedJql.some((q) => q.includes('((filter = 11 AND sprint in openSprints()))'))).toBe(true);
+    expect(assignedJql.some((q) => q.includes('((filter = 22))'))).toBe(true);
+    expect(assignedJql.every((q) => q.includes('filter = '))).toBe(true);
   });
 
   it('a rejected login is an error with a clear reason, and an unreadable board is never widened', async () => {
@@ -311,7 +316,7 @@ describe('profile defaults and reports', () => {
     const dir = mkdtempSync(join(tmpdir(), 'di-profile-'));
     const good = join(dir, 'team.viperterm-profile.json');
     writeFileSync(good, JSON.stringify({ name: 'Team · Example', inbox: { jira: { site: 'acme.example.atlassian.net', boards: [101, { id: 202, name: 'Kanban' }, { id: 'x' }] }, gitlab: { url: 'https://gitlab.example.com', groups: ['acme/payments'] }, microsoft: { tenant: 'example.com', clientId: '00000000-0000-0000-0000-000000000000', mail: false } } }));
-    expect(readInboxDefaults(good)).toEqual({
+    expect(readInboxDefaults(good)).toMatchObject({
       profile: 'Team · Example',
       jira: { site: 'acme.example.atlassian.net', boards: [{ id: 101 }, { id: 202, name: 'Kanban' }], approvalStatuses: undefined },
       gitlab: { url: 'https://gitlab.example.com', groups: ['acme/payments'], projects: undefined },

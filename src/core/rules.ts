@@ -56,6 +56,8 @@ export function duration(hours: number): string {
 }
 
 const BAD_HEALTH = ['Degraded', 'Missing'];
+/** "payments-api", or "payments-api (staging)" when there are several Argo CD instances. */
+const appName = (a: { name: string; instance?: string }) => (a.instance ? `${a.name} (${a.instance})` : a.name);
 const BAD_PHASE = ['Failed', 'Error'];
 /** "OPS-70" if the title has a ticket key, else "!21" from the MR ref. */
 const shortRef = (i: InboxItem) => /\b[A-Z][A-Z0-9]{1,9}-\d+\b/.exec(i.title)?.[0] ?? (i.ref?.match(/![0-9]+$/)?.[0] ?? i.title);
@@ -67,6 +69,27 @@ const sinceH = (i: InboxItem, c: RuleContext) => hoursSince(i.session?.since ?? 
 const clock = (iso: string) =>
   new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
 
+const sameDay = (a: Date, b: Date) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+const isTask = (i: InboxItem) => i.kind === 'task' && !!i.task;
+const urgentTask = (i: InboxItem) => i.task?.priority === 'P1' || i.task?.severity === 'critical';
+const dueToday = (i: InboxItem, c: RuleContext) => !!i.task?.due && sameDay(new Date(i.task.due), c.now);
+
+/** "due 17:00", "due Fri 19 Dec", "due Fri 19 Dec 10:00": a date-only task has no time. */
+export function dueText(i: InboxItem, now: Date): string {
+  const t = i.task;
+  if (!t?.due) return '';
+  const d = new Date(t.due);
+  const day = d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+  if (sameDay(d, now)) return t.dueDateOnly ? 'due today' : `due ${clock(t.due)}`;
+  return t.dueDateOnly ? `due ${day}` : `due ${day} ${clock(t.due)}`;
+}
+
+/** " · P2 · high · goal: ship the refund fix": what the card adds after its reason. */
+function taskTail(i: InboxItem): string {
+  const t = i.task!;
+  return [` · ${t.priority}`, t.severity ? ` · ${t.severity}` : '', t.goal ? ` · goal: ${t.goal}` : ''].join('');
+}
+
 /**
  * Tier-0 rules, first match wins. Order is the product: "who waits on me" and "what of mine broke" first.
  * Later milestones append user rules (from the `n` key) before the default.
@@ -77,6 +100,19 @@ export const DEFAULT_RULES: Rule[] = [
     bucket: 'now',
     when: (i, c) => i.kind === 'meeting' && !!i.meeting && minutesUntil(i.meeting.start, c.now) >= 0 && minutesUntil(i.meeting.start, c.now) <= c.meetingSoonMinutes,
     reason: (i, c) => `Starts in ${Math.round(minutesUntil(i.meeting!.start, c.now))} min`,
+  },
+  {
+    id: 'task-overdue',
+    bucket: 'now',
+    // A date-only task is due at the end of its day: it is overdue from the next morning.
+    when: (i, c) => isTask(i) && !!i.task!.due && new Date(i.task!.due) < c.now,
+    reason: (i, c) => `Your task is overdue by ${duration(-minutesUntil(i.task!.due!, c.now) / 60)}${taskTail(i)}`,
+  },
+  {
+    id: 'task-due-soon',
+    bucket: 'now',
+    when: (i, c) => isTask(i) && !!i.task!.due && ((!i.task!.dueDateOnly && minutesUntil(i.task!.due, c.now) <= 60) || (urgentTask(i) && dueToday(i, c))),
+    reason: (i, c) => `Your task is ${dueText(i, c.now)}${taskTail(i)}`,
   },
   {
     id: 'agent-needs-permission',
@@ -114,7 +150,7 @@ export const DEFAULT_RULES: Rule[] = [
     when: (i) => i.kind === 'deploy' && !!i.deploy?.app && (BAD_HEALTH.includes(i.deploy.app.health) || BAD_PHASE.includes(i.deploy.app.phase ?? '')),
     reason: (i) => {
       const a = i.deploy!.app!;
-      return BAD_PHASE.includes(a.phase ?? '') ? `Sync of ${a.name} failed for your change` : `${a.name} is ${a.health} after your deploy`;
+      return BAD_PHASE.includes(a.phase ?? '') ? `Sync of ${appName(a)} failed for your change` : `${appName(a)} is ${a.health} after your deploy`;
     },
   },
   {
@@ -133,7 +169,7 @@ export const DEFAULT_RULES: Rule[] = [
     id: 'urgent-assigned',
     bucket: 'now',
     when: (i) => i.kind === 'issue' && !!i.mine && ['Highest', 'Blocker', 'Critical'].includes(i.priority ?? ''),
-    reason: (i) => `${i.priority} priority, assigned to you`,
+    reason: (i) => `${i.priority} priority, assigned to you${i.project && i.project !== i.ref?.split('-')[0] ? ` · ${i.project}` : ''}`,
   },
   {
     id: 'agent-mr-review',
@@ -245,7 +281,7 @@ export const DEFAULT_RULES: Rule[] = [
     id: 'deploy-healthy',
     bucket: 'digest',
     when: (i) => i.kind === 'deploy' && i.deploy?.app?.health === 'Healthy' && i.deploy.app.sync === 'Synced',
-    reason: (i) => `Deployed and healthy on ${i.deploy!.app!.name}`,
+    reason: (i) => `Deployed and healthy on ${appName(i.deploy!.app!)}`,
   },
   {
     id: 'deploy-in-progress',
@@ -253,7 +289,7 @@ export const DEFAULT_RULES: Rule[] = [
     when: (i) => i.kind === 'deploy',
     reason: (i, c) =>
       i.deploy?.app
-        ? `Deploying to ${i.deploy.app.name} (${i.deploy.app.health})`
+        ? `Deploying to ${appName(i.deploy.app)} (${i.deploy.app.health})`
         : !i.deploy?.pipeline
           ? `Merged into ${i.deploy?.branch ?? 'target'}, no pipeline yet`
           : i.deploy.pipeline.status === 'success'
@@ -266,7 +302,19 @@ export const DEFAULT_RULES: Rule[] = [
     id: 'app-unhealthy',
     bucket: 'digest',
     when: (i) => i.kind === 'app' && !!i.app && (BAD_HEALTH.includes(i.app.health) || i.app.sync === 'OutOfSync'),
-    reason: (i) => `${i.app!.name} is ${i.app!.health}, ${i.app!.sync}`,
+    reason: (i) => `${appName(i.app!)} is ${i.app!.health}, ${i.app!.sync}`,
+  },
+  {
+    id: 'task-today',
+    bucket: 'today',
+    when: (i, c) => isTask(i) && (dueToday(i, c) || (!i.task!.due && (urgentTask(i) || i.task!.priority === 'P2' || i.task!.severity === 'high'))),
+    reason: (i, c) => `Your task${i.task!.due ? `, ${dueText(i, c.now)}` : ''}${taskTail(i)}`,
+  },
+  {
+    id: 'task-open',
+    bucket: 'digest',
+    when: (i) => isTask(i),
+    reason: (i, c) => `Your task${i.task!.due ? `, ${dueText(i, c.now)}` : ''}${taskTail(i)}`,
   },
   {
     id: 'meeting-today',
@@ -278,7 +326,8 @@ export const DEFAULT_RULES: Rule[] = [
     id: 'assigned-active',
     bucket: 'today',
     when: (i, c) => i.kind === 'issue' && !!i.mine && hoursSince(i.createdAt, c.now) <= 48 && i.status !== 'Done',
-    reason: (i) => `Assigned to you, ${i.status ?? 'open'}`,
+    // project is the board ("Spring board") when the source knows it, else the ticket prefix.
+    reason: (i) => `Assigned to you, ${i.status ?? 'open'}${i.project && i.project !== i.ref?.split('-')[0] ? ` · ${i.project}` : ''}`,
   },
   {
     id: 'unread-mail-important',

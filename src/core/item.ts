@@ -17,6 +17,7 @@ export type ItemKind =
   | 'agent'
   | 'job'
   | 'health'
+  | 'task'
   | 'other';
 
 export interface InboxItem {
@@ -55,6 +56,23 @@ export interface InboxItem {
   mr?: MrInfo;
   /** A post-deploy health check (kind `health`, wave 5). */
   health?: HealthInfo;
+  /** A task you wrote yourself (kind `task`). */
+  task?: TaskInfo;
+}
+
+export type TaskPriority = 'P1' | 'P2' | 'P3' | 'P4';
+export type TaskSeverity = 'low' | 'medium' | 'high' | 'critical';
+
+/** Your own task: what, how important, by when, and why (the goal). Stored locally, never sent anywhere. */
+export interface TaskInfo {
+  priority: TaskPriority;
+  severity?: TaskSeverity;
+  description?: string;
+  goal?: string;
+  /** ISO-8601. A date without a time means the end of that day. */
+  due?: string;
+  /** True when `due` was given as a date only (shown without a time). */
+  dueDateOnly?: boolean;
 }
 
 export interface HealthInfo {
@@ -129,6 +147,8 @@ export interface AppStatus {
   /** Commit SHAs this app runs: the sync revision plus tags of its images that look like SHAs. */
   shas: string[];
   url?: string;
+  /** Which Argo CD instance, when there are several ("Test cluster"). */
+  instance?: string;
 }
 
 /** Correlation key for a commit. Seven hex characters, the length tools usually show and tag images with. */

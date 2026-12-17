@@ -17,11 +17,14 @@ import { applyState, MemoryStore, snoozeUntil, snoozeUntilEvent, stateFor, type 
 import { KIND_LABEL, age, clock, fit } from './format.js';
 import { ACTIONS, DEFAULT_KEYS, keyName, keysFor, type ActionId, type Binding } from './keys.js';
 import { THEMES, type Theme } from './theme.js';
+import type { InboxItem } from '../core/item.js';
 import { guideSteps, isSlashCommand, SLASH_COMMANDS } from './guide.js';
 
 export interface LocalState {
   sessions: SessionRow[];
   focus?: FocusWindow;
+  /** Your own tasks, as items (src/local/tasks.ts). */
+  tasks?: InboxItem[];
 }
 
 export interface AppProps {
@@ -199,7 +202,7 @@ export function App({
   const at = useMemo(() => now(), [tick, polledAt]); // eslint-disable-line react-hooks/exhaustive-deps
   const liveSessions = useMemo(() => localState.sessions.filter((s) => isLive(s, at)), [localState, at]);
   const view = useMemo(
-    () => applyState(triage([...result.items, ...sessionItems(liveSessions)], at, rules, triageOptions), store.list(), at),
+    () => applyState(triage([...result.items, ...sessionItems(liveSessions), ...(localState.tasks ?? [])], at, rules, triageOptions), store.list(), at),
     [result, liveSessions, at, rules, triageOptions, store, stateVersion],
   );
 

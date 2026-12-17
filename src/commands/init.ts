@@ -20,14 +20,14 @@ import {
   type HookSettings,
 } from '../local/install.js';
 import { featureOn } from '../features.js';
-import { argocdSource, githubSource, googleCalendarSource, INTEGRATIONS } from '../sources/catalog.js';
+import { githubSource, googleCalendarSource, INTEGRATIONS, nth } from '../sources/catalog.js';
 import type { SourceConfig } from '../sources/types.js';
 import { writeSecrets } from '../secrets.js';
 import { formatDoctor, runDoctor } from './doctor.js';
 import { selfCommand, splitCmd } from './setup.js';
 import type { AlertsConfig } from '../alerts.js';
 import { healthStep } from './initHealth.js';
-import { gitlabRestStep, jiraRestStep, microsoftStep, readInboxDefaults, teamsAlertStep, type InboxDefaults } from './initRest.js';
+import { argocdStep, gitlabRestStep, icsStep, jiraRestStep, microsoftStep, readInboxDefaults, teamsAlertStep, type InboxDefaults } from './initRest.js';
 import { launchdPath, launchdPlist, startCommands, systemdPath, systemdUnit } from '../local/service.js';
 
 /**
@@ -74,11 +74,16 @@ class Prompt {
       this.out.muted = false;
     }
   }
-  async choose(q: string, options: string[]): Promise<number[]> {
+  async choose(q: string, options: string[], def: number[] = []): Promise<number[]> {
     options.forEach((o, i) => console.log(`  ${i + 1}) ${o}`));
-    const a = await this.ask(`${q} ${dim('(numbers, comma separated, Enter to skip)')}`);
-    return [...new Set(a.split(/[\s,]+/).map(Number).filter((n) => n >= 1 && n <= options.length).map((n) => n - 1))];
+    const a = await this.ask(`${q} ${dim(def.length ? '(numbers, comma separated)' : '(numbers, comma separated, Enter to skip)')}`, def.map((i) => i + 1).join(', '));
+    return parseChoice(a, options.length);
   }
+}
+
+/** "1, 3" or "1 3" to 0-based indexes; out-of-range numbers are ignored. */
+export function parseChoice(answer: string, count: number): number[] {
+  return [...new Set(answer.split(/[\s,]+/).map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= count).map((n) => n - 1))];
 }
 
 function readJsonFile<T>(path: string): T | undefined {
@@ -171,8 +176,15 @@ export async function initCommand(args: string[] = []): Promise<number> {
   try {
     console.log(`\n${bold('Dev Inbox setup')}`);
     console.log(`Writes ${configPath().replace(homedir(), '~')} and secrets.env (mode 600). Every source is read-only.`);
-    if (defaults.profile || defaults.jira || defaults.gitlab || defaults.microsoft)
-      console.log(dim(`Team defaults from ${defaults.profile ? `profile "${defaults.profile}"` : 'the profile'}: ${[defaults.gitlab && 'GitLab', defaults.jira && 'Jira', defaults.microsoft && 'Microsoft 365'].filter(Boolean).join(', ') || 'none for Dev Inbox'}. Press Enter to accept a default.`));
+    if (defaults.profile || defaults.jira || defaults.gitlab || defaults.microsoft || defaults.argocd || defaults.victorialogs)
+      console.log(
+        dim(
+          `Team defaults from ${defaults.profile ? `profile "${defaults.profile}"` : 'the profile'}: ${
+            [defaults.gitlab && 'GitLab', defaults.jiras?.length && `Jira${defaults.jiras.length > 1 ? ` (${defaults.jiras.length})` : ''}`, defaults.argocd?.length && `Argo CD (${defaults.argocd.length})`, defaults.microsoft && 'Microsoft 365', defaults.victorialogs && 'VictoriaLogs'].filter(Boolean).join(', ') ||
+            'none for Dev Inbox'
+          }. Press Enter to accept a default.`,
+        ),
+      );
     console.log(existing ? 'A config exists. For each source you set up before: keep it, reconfigure it, or turn it off.\n' : 'Skip any step with Enter. Run this again any time: dev-inbox wizard, or /wizard in the inbox.\n');
 
     // 1. Code hosting
@@ -211,25 +223,54 @@ export async function initCommand(args: string[] = []): Promise<number> {
       else if (toRest) console.log(dim('  Kept the old Jira source. Try again: dev-inbox wizard'));
       if (s?.enabled === false && !toRest) console.log(dim('  Jira saved, turned off. On again: dev-inbox wizard, or dev-inbox source jira on'));
     }
+    // More Jiras: another site, or a second set of boards under its own name ("Incident Management").
+    if (sources.get('jira')?.type === 'jira-rest') {
+      for (let n = 1; n < 6; n++) {
+        const { id } = nth('jira', 'JIRA_AUTH', n);
+        const state = await existingStep(p, sources, id, `Jira #${n + 1} (${String((sources.get(id)?.options as { label?: string })?.label ?? id)})`);
+        const d = defaults.jiras?.[n];
+        if (state === 'keep' || state === 'off') continue;
+        if (state === 'new' && !(await p.yes(d ? `Add "${d.label ?? d.site}" from the team profile?` : 'Add another Jira (another site, or boards under another name)?', Boolean(d)))) break;
+        const more = await jiraRestStep(p, d, sources.get(id), secrets, (t) => console.log(t), dim, { n });
+        if (more) sources.set(id, more);
+      }
+    }
 
     // 3. Deploys
     console.log(`\n${bold(`3/${STEPS} Deploys`)}`);
-    const argoState = await existingStep(p, sources, 'argocd', 'Argo CD');
-    if (argoState === 'reconfigure' || (argoState === 'new' && (await p.yes('Do you deploy with Argo CD?', false)))) {
-      const url = await p.ask('Argo CD URL', 'https://argocd.your-company.com');
-      console.log(dim('  Token: argocd account generate-token (read-only account recommended)'));
-      const token = await p.secret('Argo CD token');
-      if (token) secrets.ARGOCD_TOKEN = token;
-      const search = await p.ask('Only apps whose name contains (optional, e.g. -prod)');
-      sources.set('argocd', argocdSource({ baseUrl: url, search: search || undefined }));
-      await tokenLater(p, sources, 'argocd', 'Argo CD', Boolean(token), 'ARGOCD_TOKEN');
+    const argos = [...sources.values()].filter((s) => s.type === 'argocd');
+    let argoState: ExistingChoice = 'new';
+    if (argos.length) {
+      console.log(`  Argo CD is set up: ${argos.map((s) => (s.options as { label?: string })?.label ?? s.id).join(', ')}.`);
+      argoState = existingChoice(await p.ask(`  Keep, reconfigure or turn off? ${dim('k / r / o')}`, 'k'));
+      if (argoState === 'off') for (const s of argos) sources.set(s.id, { ...s, enabled: false });
+    }
+    if (argoState === 'reconfigure' || (argoState === 'new' && (await p.yes('Do you deploy with Argo CD?', Boolean(defaults.argocd?.length))))) {
+      for (const s of argos) sources.delete(s.id);
+      for (const s of await argocdStep(p, defaults.argocd, argos, secrets, (t) => console.log(t), dim)) sources.set(s.id, s);
     }
 
     // 4. Calendar (OAuth), chat, cloud agents
     console.log(`\n${bold(`4/${STEPS} Calendar, chat, cloud agents`)}`);
+    console.log(dim('  Meetings become cards ("Starts in 10 min") and alerts. Pick one or more:'));
+    const icsState = await existingStep(p, sources, 'calendar-ics', 'Calendar link (ICS)');
+    const gcState = await existingStep(p, sources, 'calendar', 'Google Calendar');
+    const msState = await existingStep(p, sources, 'microsoft', 'Teams and Outlook');
+    const calOffer = [
+      icsState === 'new' ? 'Outlook / Teams calendar from its ICS link (no admin, no sign-in; Google and Apple links work too)' : '',
+      gcState === 'new' ? 'Google Calendar (OAuth sign-in)' : '',
+      msState === 'new' ? 'Teams chats, Outlook mail and meetings (Microsoft 365 sign-in; needs an app registration by your admin)' : '',
+    ];
+    const calList = calOffer.filter(Boolean);
+    const calPicked = calList.length ? (await p.choose('Which do you use?', calList, defaults.microsoft?.clientId ? [calList.indexOf(calOffer[2]!)].filter((i) => i >= 0) : [])).map((i) => calList[i]) : [];
+    if (icsState === 'reconfigure' || calPicked.includes(calOffer[0])) {
+      const r = await icsStep(p, icsState === 'reconfigure', secrets, (t) => console.log(t), dim);
+      if (r && r !== 'keep') sources.set('calendar-ics', r);
+    }
     const oauthOn = featureOn('oauth', existing?.features);
-    if (!oauthOn) console.log(dim('  OAuth is turned off (dev-inbox feature oauth on). Google Calendar skipped.'));
-    else if (await p.yes('Do you use Google Calendar?', false)) {
+    const wantGoogle = gcState === 'reconfigure' || calPicked.includes(calOffer[1]);
+    if (wantGoogle && !oauthOn) console.log(dim('  OAuth is turned off (dev-inbox feature oauth on). Google Calendar skipped.'));
+    else if (wantGoogle) {
       console.log(dim('  One-time setup in Google Cloud (about 3 minutes):'));
       console.log(dim('   1. console.cloud.google.com → pick or create a project → enable "Google Calendar MCP API"'));
       console.log(dim('   2. Google Auth Platform → Clients → Create client → type "Desktop app"'));
@@ -244,8 +285,7 @@ export async function initCommand(args: string[] = []): Promise<number> {
         else notes.push('Sign in later: dev-inbox login calendar');
       }
     }
-    const msState = await existingStep(p, sources, 'microsoft', 'Teams and Outlook');
-    if (msState === 'reconfigure' || (msState === 'new' && (await p.yes('Do you use Microsoft Teams or Outlook (work account)?', Boolean(defaults.microsoft))))) {
+    if (msState === 'reconfigure' || calPicked.includes(calOffer[2])) {
       const r = await microsoftStep(p, defaults.microsoft, sources.get('microsoft'), (t) => console.log(t), dim);
       if (r) {
         sources.set('microsoft', r.source);
@@ -353,7 +393,7 @@ export async function initCommand(args: string[] = []): Promise<number> {
 
     // 7. Post-deploy health
     console.log(`\n${bold(`7/${STEPS} Health checks after a deploy`)}`);
-    const health = await healthStep(p, existing?.health, secrets, (s) => console.log(s), dim);
+    const health = await healthStep(p, existing?.health, secrets, (s) => console.log(s), dim, { defaults: { victorialogs: defaults.victorialogs } });
     extra.health = health;
     testHealth = !!health && (await p.yes('Test the health probes now (dev-inbox health test)?', true));
 
@@ -381,7 +421,7 @@ export async function initCommand(args: string[] = []): Promise<number> {
     console.log(`\n✓ Saved ${configPath().replace(homedir(), '~')}${sources.size ? ` (${[...sources.keys()].join(', ')})` : ''}`);
   }
   if (Object.keys(secrets).length) writeSecrets(secrets);
-  if (sources.size === 0) console.log('No sources chosen. The inbox keeps SYNTHETIC demo data; local agents still work.');
+  if (sources.size === 0) console.log('No sources chosen. ViperTerm\'s Inbox stays empty (demo only when you ask for it in the Guide); `dev-inbox` in a terminal shows SYNTHETIC demo data. Local agents and your tasks still work.');
   if (installService) installBackgroundService();
   if (extra.health && sources.size === 0 && !existing?.sources) notes.push('Health checks start after a deploy of your change: add GitLab (and Argo CD) so Dev Inbox sees deploys. Until then the demo data is used.');
   for (const n of notes) console.log(`• ${n}`);

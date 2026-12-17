@@ -78,10 +78,14 @@ export interface RestDeps {
   sleep?: (ms: number) => Promise<void>;
 }
 
+/** Args that steer the request and are not query parameters. */
+const CONTROL = new Set(['$headers', '$raw', '$lines']);
+
 function buildUrl(base: string, path: string, query: Record<string, unknown>): string {
-  const url = new URL(path.startsWith('http') ? path : `${base.replace(/\/+$/, '')}${path.startsWith('/') ? '' : '/'}${path}`);
+  // An empty path is the base itself (an ICS link is a whole URL, often with its own query).
+  const url = new URL(path.startsWith('http') ? path : !path ? base : `${base.replace(/\/+$/, '')}${path.startsWith('/') ? '' : '/'}${path}`);
   for (const [k, v] of Object.entries(query)) {
-    if (v === undefined || v === null || k === '$headers') continue;
+    if (v === undefined || v === null || CONTROL.has(k)) continue;
     if (Array.isArray(v)) for (const x of v) url.searchParams.append(k, String(x));
     else url.searchParams.set(k, String(v));
   }
@@ -91,12 +95,15 @@ function buildUrl(base: string, path: string, query: Record<string, unknown>): s
 /** One GET (or token POST) with a timeout and at most two waits on 429. */
 export async function requestJson<T>(server: RestServer, route: string, query: Record<string, unknown> = {}, deps: RestDeps = {}): Promise<{ value: T; bytes: number; headers: Headers }> {
   const [method, path] = route.includes(' ') ? (route.split(' ', 2) as [string, string]) : ['GET', route];
+  // $raw: the body as text (ICS). $lines: one JSON value per line (VictoriaLogs, NDJSON).
+  const raw = query.$raw === true;
+  const lines = query.$lines === true;
   if (method !== 'GET') throw new Error(`${route}: only GET is allowed for sources (read-only)`);
   const doFetch = deps.fetch ?? ((u, i) => fetch(u, i));
   const sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   const url = buildUrl(server.baseUrl, path, query);
   for (let attempt = 0; ; attempt++) {
-    const headers: Record<string, string> = { Accept: 'application/json', ...server.headers, ...((query.$headers as Record<string, string>) ?? {}) };
+    const headers: Record<string, string> = { Accept: raw ? 'text/calendar, text/plain, */*' : lines ? 'application/x-ndjson, application/json' : 'application/json', ...server.headers, ...((query.$headers as Record<string, string>) ?? {}) };
     if (deps.token) headers.Authorization = `Bearer ${await deps.token()}`;
     let res: Response;
     try {
@@ -111,7 +118,15 @@ export async function requestJson<T>(server: RestServer, route: string, query: R
       continue;
     }
     if (!res.ok) throw new HttpError(res.status, path.split('?')[0]!, errorDetail(text));
-    if (!text) return { value: undefined as T, bytes: 0, headers: res.headers };
+    if (raw) return { value: text as T, bytes: text.length, headers: res.headers };
+    if (!text) return { value: (lines ? [] : undefined) as T, bytes: 0, headers: res.headers };
+    if (lines) {
+      try {
+        return { value: text.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l)) as T, bytes: text.length, headers: res.headers };
+      } catch {
+        throw new Error(`${path}: answer is not JSON lines (wrong URL, or a sign-in page in between)`);
+      }
+    }
     try {
       return { value: JSON.parse(text) as T, bytes: text.length, headers: res.headers };
     } catch {

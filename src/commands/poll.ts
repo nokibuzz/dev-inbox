@@ -1,3 +1,4 @@
+import { TaskList, taskItems } from '../local/tasks.js';
 import { alertsOf, triageOptionsOf, type AppConfig } from '../config.js';
 import { sendAlerts } from '../alerts.js';
 import { allCards, healthRunner } from '../health/run.js';
@@ -29,7 +30,7 @@ export async function refreshSnapshot(config: AppConfig, now: Date, opts: { heal
       await health.step(allCards(triage(result.items, now, undefined, triageOptionsOf(config))), now, (list) => sendAlerts(list, alertsOf(config), local, now)).catch(() => []);
       await health.close();
     }
-    const view = applyState(triage([...result.items, ...sessionItems(sessions), ...(health?.items() ?? [])], now, undefined, triageOptionsOf(config)), state.list(), now);
+    const view = applyState(triage([...result.items, ...sessionItems(sessions), ...taskItems(new TaskList(local).all()), ...(health?.items() ?? [])], now, undefined, triageOptionsOf(config)), state.list(), now);
     const snapshot = toSnapshot(view, now, config.synthetic, [...errors, ...result.stats.flatMap((s) => s.errors.map((e) => `${s.source}: ${e}`))]);
     state.saveSnapshot(snapshot);
     state.recordPoll(now, result.stats);

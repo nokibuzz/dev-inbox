@@ -13,6 +13,8 @@ export interface ArgocdOptions {
   uiUrl?: string;
   /** Only apps whose name contains this, e.g. `-prod`. */
   search?: string;
+  /** Your name for this instance when you have more than one ("Test cluster", "Prod"). */
+  label?: string;
 }
 
 const SHA_LIKE = /^[0-9a-f]{7,40}$/i;
@@ -32,12 +34,12 @@ export function createArgocdAdapter(config: SourceConfig): SourceAdapter {
       const result = await ctx.call<{ items?: ArgoApp[] } | ArgoApp[]>('list_applications', opts.search ? { search: opts.search } : {});
       if (!result) return [];
       const apps = Array.isArray(result) ? result : (result.items ?? []);
-      return apps.map((a) => fromApp(config.id, a, opts.uiUrl));
+      return apps.map((a) => fromApp(config.id, a, opts.uiUrl, opts.label));
     },
   };
 }
 
-export function fromApp(source: string, a: ArgoApp, uiUrl?: string): InboxItem {
+export function fromApp(source: string, a: ArgoApp, uiUrl?: string, label?: string): InboxItem {
   const shas = appShas(a);
   const status: AppStatus = {
     name: a.metadata.name,
@@ -47,6 +49,7 @@ export function fromApp(source: string, a: ArgoApp, uiUrl?: string): InboxItem {
     syncedAt: a.status.operationState?.finishedAt,
     shas,
     url: uiUrl ? `${uiUrl.replace(/\/$/, '')}/applications/${a.metadata.namespace}/${a.metadata.name}` : undefined,
+    ...(label ? { instance: label } : {}),
   };
   return {
     id: `${source}:app:${a.metadata.name}`,
