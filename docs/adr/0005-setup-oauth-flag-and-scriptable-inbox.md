@@ -6,7 +6,7 @@ Date: 2026-12-12 · Status: accepted
 
 Real sources need tokens, and a tool that is hard to set up does not get used. Google Calendar, and later
 Outlook and Teams, need OAuth, which is the riskiest new code: if it breaks, the rest of the inbox must keep
-working. Developers also asked for more of what terminal multiplexers such as Rex do: jump to the waiting
+working. Developers also asked for more of what modern terminal multiplexers do: jump to the waiting
 agent, react to events from scripts, snooze until something happens, and a command palette with their own
 commands, keys and colors.
 

@@ -1,3 +1,4 @@
+import { cardCategory } from '../core/category.js';
 import { reviewMinutes } from '../core/review.js';
 import type { Bucket } from '../core/rules.js';
 import type { Card } from '../core/triage.js';
@@ -16,6 +17,8 @@ export interface SnapshotCard {
   title: string;
   ref?: string;
   url?: string;
+  /** Where it comes from: your Jira board's name, "Jira · other", GitLab, Teams… */
+  category?: string;
   /** Other items in the card: "ISSUE jira PAY-102 (In Progress)". */
   linked: string[];
   /** For review decisions: size, CI, which agent made it, and a rough review time. */
@@ -48,6 +51,7 @@ export function toSnapshot(view: Visible, at: Date, synthetic: boolean, errors: 
       title: c.title,
       ref: c.lead.ref,
       url: c.lead.url,
+      category: cardCategory(c),
       linked: c.items.slice(1).map(({ item }) => `${item.kind} ${item.source} ${item.ref ?? ''}${item.status ? ` (${item.status})` : ''}`.trim()),
       ...mrOf(c),
     })),

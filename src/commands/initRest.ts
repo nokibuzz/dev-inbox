@@ -3,6 +3,8 @@ import { expandEnvValue } from '../config.js';
 import { argocdSource, gitlabRestSource, graphSource, icsHttps, icsSource, jiraRestSource, nth } from '../sources/catalog.js';
 import type { SourceConfig } from '../sources/types.js';
 import { postTeams, teamsPayload, validWebhook } from '../teams.js';
+import { chatIdOf, tenantOf } from '../sources/graph.js';
+import { parseJiraUrl, type JiraBoardRef } from '../sources/jiraRest.js';
 import { checkSource, type Check } from './doctor.js';
 import type { Ask } from './initHealth.js';
 
@@ -28,7 +30,8 @@ export interface InboxDefaults {
 export interface JiraDefaults {
   label?: string;
   site?: string;
-  boards?: Array<{ id: number; name?: string }>;
+  /** Boards, dashboards, filters or searches: their full link (`url`), or an old board `id`. */
+  boards?: JiraBoardRef[];
   approvalStatuses?: string[];
 }
 
@@ -46,18 +49,27 @@ export function readInboxDefaults(file: string): InboxDefaults | { error: string
   const inbox = (p.inbox ?? raw) as Record<string, Record<string, unknown> | undefined>;
   const strs = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim()) : undefined);
   const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+  // A board is a full link ("https://…/boards/128", "…/dashboards/123"), { url, name }, or an old id.
   const boardsOf = (j: Record<string, unknown>) =>
     Array.isArray(j.boards)
-      ? (j.boards as unknown[]).flatMap((b) => {
-          const o = (typeof b === 'number' ? { id: b } : b) as { id?: unknown; name?: unknown };
+      ? (j.boards as unknown[]).flatMap((b): JiraBoardRef[] => {
+          const o = (typeof b === 'number' ? { id: b } : typeof b === 'string' ? { url: b } : b) as { id?: unknown; name?: unknown; url?: unknown };
+          const name = str(o?.name) ? { name: str(o.name) } : {};
+          const url = str(o?.url);
+          if (url) return parseJiraUrl(url).view ? [{ url, ...name }] : [];
           const id = Number(o?.id);
-          return Number.isInteger(id) && id > 0 ? [{ id, ...(str(o.name) ? { name: str(o.name) } : {}) }] : [];
+          return Number.isInteger(id) && id > 0 ? [{ id, ...name }] : [];
         })
       : undefined;
+  // The site comes from a board link when the profile does not name it.
+  const siteOf = (j: Record<string, unknown>, boards: JiraBoardRef[] | undefined) => str(j.site) ?? boards?.map((b) => (b.url ? parseJiraUrl(b.url).site : undefined)).find(Boolean);
   if (secretKeys(inbox).length) return { error: 'the profile has a token, password or secret field: tokens belong only in the wizard, never in a profile' };
   // "jira" is one Jira or a list of them; "argocd" one instance or a list.
   const asList = (v: unknown) => (Array.isArray(v) ? v : v && typeof v === 'object' ? [v] : []) as Array<Record<string, unknown>>;
-  const jiras = asList(inbox.jira).map((j): JiraDefaults => ({ ...(str(j.label) ? { label: str(j.label) } : {}), site: str(j.site), boards: boardsOf(j), approvalStatuses: strs(j.approvalStatuses) }));
+  const jiras = asList(inbox.jira).map((j): JiraDefaults => {
+    const boards = boardsOf(j);
+    return { ...(str(j.label) ? { label: str(j.label) } : {}), site: siteOf(j, boards), boards, approvalStatuses: strs(j.approvalStatuses) };
+  });
   const argocd = asList(inbox.argocd).flatMap((a) => (str(a.url) ? [{ url: str(a.url)!, ...(str(a.label) ? { label: str(a.label) } : {}), ...(str(a.search) ? { search: str(a.search) } : {}) }] : []));
   const vl = inbox.victorialogs as Record<string, unknown> | undefined;
   return {
@@ -149,21 +161,45 @@ export async function jiraRestStep(
   dim: (s: string) => string,
   o: { n?: number } = {},
 ): Promise<SourceConfig | undefined> {
-  const opts = (current?.options ?? {}) as { siteUrl?: string; label?: string; boards?: Array<{ id: number; name?: string }>; approvalStatuses?: string[] };
+  const opts = (current?.options ?? {}) as { siteUrl?: string; label?: string; boards?: JiraBoardRef[]; approvalStatuses?: string[] };
   const n = o.n ?? 0;
   const ids = nth('jira', 'JIRA_AUTH', n);
   const label = (await p.ask(`Name for this Jira ${dim('(shown on cards when you have more than one; Enter for none)')}`, d?.label ?? opts.label ?? '')) || undefined;
-  const site = withHttps(await p.ask('Jira site', d?.site ?? opts.siteUrl ?? 'your-company.atlassian.net'));
-  const cloudId = await fetchCloudId(site);
-  const boardDefault = (d?.boards ?? opts.boards ?? []).map((b) => b.id).join(', ');
-  const boardIds = list(await p.ask(`Board ids ${dim('(from the board URL …/boards/<id>; comma separated, Enter for none)')}`, boardDefault)).map(Number).filter((x) => Number.isInteger(x) && x > 0);
-  const named = new Map((d?.boards ?? opts.boards ?? []).map((b) => [b.id, b.name]));
-  const boards: Array<{ id: number; name?: string }> = [];
-  for (const id of boardIds) {
-    // Your name for the board is what its cards show: "Spring board", "Incident Management board".
-    const name = await p.ask(`  Name for board ${id} ${dim("(shown on its cards; Enter: Jira's name)")}`, named.get(id) ?? '');
-    boards.push({ id, ...(name ? { name } : {}) });
+  // Full links, not ids: a team may follow a board (…/boards/128), a dashboard (…/dashboards/123), a filter or a search.
+  const known = d?.boards ?? opts.boards ?? [];
+  const oldSite = d?.site ?? opts.siteUrl;
+  const linkOf = (b: JiraBoardRef) => b.url ?? (oldSite && b.id ? `${withHttps(oldSite)}/secure/RapidBoard.jspa?rapidView=${b.id}` : '');
+  print(dim('  Paste the links of the boards or dashboards you follow (copy them from the browser address bar).'));
+  print(dim('  Board …/boards/128, dashboard …/dashboards/12345, filter …?filter=10042 or a search …?jql=… all work.'));
+  let boards: JiraBoardRef[] = [];
+  let site = oldSite ? withHttps(oldSite) : '';
+  for (;;) {
+    const links = list(await p.ask(`Board or dashboard links ${dim('(comma separated, Enter for none)')}`, known.map(linkOf).filter(Boolean).join(', ')));
+    const parsed = links.map((l) => ({ l, r: parseJiraUrl(l) }));
+    const bad = parsed.find((x) => !x.r.view);
+    if (bad) {
+      print(`  ✗ ${bad.l.slice(0, 80)}: ${bad.r.error}`);
+      continue;
+    }
+    const sites = [...new Set(parsed.map((x) => x.r.site!))];
+    if (sites.length > 1) {
+      print(`  ✗ These links are on ${sites.length} sites (${sites.join(', ')}). Add the other site as another Jira.`);
+      continue;
+    }
+    if (sites[0]) site = sites[0];
+    const byLink = new Map(known.map((b) => [linkOf(b), b.name]));
+    boards = [];
+    for (const { l, r } of parsed) {
+      const what = r.view!.kind === 'jql' ? 'this search' : `${r.view!.kind} ${'id' in r.view! ? r.view!.id : ''}`.trim();
+      // Your name is the category its cards show: "Payments sprint", "Incidents". Cards from elsewhere say "other".
+      const name = await p.ask(`  Name for ${what} ${dim("(the category on its cards; Enter: Jira's name)")}`, byLink.get(l) ?? '');
+      boards.push({ url: l, ...(name ? { name } : {}) });
+    }
+    break;
   }
+  if (!site) site = withHttps(await p.ask('Jira site', 'your-company.atlassian.net'));
+  if (boards.length) print(dim(`  Site: ${site} · ${boards.length} link${boards.length === 1 ? '' : 's'}`));
+  const cloudId = await fetchCloudId(site);
   const approvalStatuses = (await p.ask('Status that means "waiting for my approval"', (d?.approvalStatuses ?? opts.approvalStatuses ?? ['Awaiting Approval']).join(', ')))
     .split(',')
     .map((s) => s.trim())
@@ -268,21 +304,59 @@ export async function icsStep(p: Ask, had: boolean, secrets: Record<string, stri
 
 export async function microsoftStep(p: Ask, d: InboxDefaults['microsoft'], current: SourceConfig | undefined, print: Print, dim: (s: string) => string): Promise<{ source: SourceConfig; signIn: boolean } | undefined> {
   const old = current?.server.transport === 'rest' ? current.server.microsoft : undefined;
+  const oldChats = ((current?.options as { teams?: { chats?: string[] } } | undefined)?.teams?.chats ?? []);
   print(dim('  Needs an app registration in your Microsoft tenant (your admin, once): see docs/microsoft.md'));
   print(dim('  Public client, delegated read-only scopes: User.Read, Chat.Read, Mail.Read, Calendars.Read, offline_access.'));
-  const tenant = await p.ask('Tenant (domain or id)', d?.tenant ?? old?.tenant ?? 'organizations');
   const clientId = await p.ask('Application (client) id', d?.clientId ?? old?.clientId ?? '');
   if (!clientId) {
     print(dim('  No client id: skipped. Ask your admin for one, then run dev-inbox wizard again.'));
+    print(dim('  Alerts to your private Teams chat need no client id: Alerts → Teams.'));
     return undefined;
   }
   const teams = await p.yes('Teams: messages that mention you, and 1:1 chats?', d?.teams ?? true);
+  // Group chats to watch: every new message there is a card. Links carry the tenant, so nobody types it.
+  let chats: string[] = oldChats;
+  let linkTenant: string | undefined;
+  if (teams) {
+    print(dim('  Group chats to watch: in Teams, chat ⋯ → Copy link. Every new message from others becomes a card.'));
+    for (;;) {
+      const raw = list(await p.ask(`Group chat links ${dim('(comma separated; Enter keeps the list, - for none)')}`, ''));
+      if (!raw.length) break;
+      if (raw.length === 1 && raw[0] === '-') {
+        chats = [];
+        break;
+      }
+      const bad = raw.filter((r) => !chatIdOf(r));
+      if (bad.length) {
+        print(`  ✗ Not a Teams chat link: ${bad[0]!.slice(0, 60)}`);
+        continue;
+      }
+      chats = [...new Set(raw.map((r) => chatIdOf(r)!))];
+      linkTenant = raw.map(tenantOf).find(Boolean);
+      print(`  ✓ ${chats.length} group chat${chats.length === 1 ? '' : 's'} to watch`);
+      break;
+    }
+  }
+  // The tenant comes from a chat link when there is one; else the profile, the old config, or "organizations".
+  const tenant = linkTenant ?? d?.tenant ?? old?.tenant ?? 'organizations';
+  if (linkTenant) print(dim(`  Tenant from the chat link: ${linkTenant}`));
   const mail = await p.yes('Outlook: unread mail (Focused)?', d?.mail ?? true);
   const calendar = await p.yes("Outlook: today's meetings?", d?.calendar ?? true);
-  const source = graphSource({ tenant, clientId, teams, mail, calendar });
+  const source = graphSource({ tenant, clientId, teams, mail, calendar, chats });
   const signIn = await p.yes('Sign in now? (shows a code for microsoft.com/devicelogin)', true);
   return { source, signIn };
 }
+
+/**
+ * How to get a webhook that posts only to you: the chat with Flow bot is a private 1:1 chat, so alerts
+ * about your tickets and deploys never land in a group chat.
+ */
+export const TEAMS_PRIVATE_CHAT_HOWTO = [
+  '  Alerts go to your private chat with Flow bot, not to a group chat. In Teams, once:',
+  '   1. Apps → Workflows → Create → template "Send webhook alerts to a chat".',
+  '   2. Post as: Flow bot · Post in: Chat with Flow bot. Save, then copy the webhook URL.',
+  '  Only you see that chat. Do not pick a group chat or a channel: your alerts are personal.',
+];
 
 /** Teams alerts: the Workflows webhook URL (hidden), checked, and a test card if you want one. */
 export async function teamsAlertStep(p: Ask, had: boolean, secrets: Record<string, string>, print: Print, dim: (s: string) => string): Promise<{ webhook: string } | undefined | 'keep' | 'off'> {
@@ -290,8 +364,8 @@ export async function teamsAlertStep(p: Ask, had: boolean, secrets: Record<strin
     const a = (await p.ask(`Teams alerts are set up. Keep, replace the URL, or turn off? ${dim('k / r / o')}`, 'k')).toLowerCase();
     if (a.startsWith('o')) return 'off';
     if (!a.startsWith('r')) return 'keep';
-  } else if (!(await p.yes('Also post these alerts to a Teams channel or chat (Teams Workflows webhook)?', false))) return undefined;
-  print(dim('  In Teams: channel ⋯ → Workflows → "Post to a channel when a webhook request is received" → copy the URL.'));
+  } else if (!(await p.yes('Also send these alerts to your private Teams chat (Teams Workflows webhook)?', false))) return undefined;
+  for (const line of TEAMS_PRIVATE_CHAT_HOWTO) print(dim(line));
   for (;;) {
     const url = await p.secret('Workflows webhook URL');
     if (!url) return undefined;
@@ -304,7 +378,7 @@ export async function teamsAlertStep(p: Ask, had: boolean, secrets: Record<strin
     if (await p.yes('Send a test card now?', true)) {
       const r = await postTeams(url, teamsPayload({ title: 'Dev Inbox is connected', body: 'Test card from dev-inbox wizard. Alerts that need you now will appear here.', priority: 'default' }, { test: true }));
       print(`  ${r.state === 'accepted' ? '✓' : '✗'} ${r.detail}`);
-      if (r.state === 'accepted') print(dim('  Check the channel now: Teams Workflows does not report delivery back.'));
+      if (r.state === 'accepted') print(dim('  Check your chat with Flow bot now: Teams Workflows does not report delivery back.'));
       else if (r.state === 'rejected' && !(await p.yes('Save this URL anyway?', false))) continue;
     }
     return { webhook: '${TEAMS_WEBHOOK_URL}' };

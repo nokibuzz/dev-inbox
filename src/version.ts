@@ -1,5 +1,5 @@
 /** Kept equal to package.json (a test checks it). */
-export const VERSION = '0.4.0';
+export const VERSION = '0.5.0';
 /**
  * Version of the `events` JSON stream that ViperTerm reads. Raise it when an event changes shape.
  * 1: ready, source, session, session.end, card.added, card.changed, card.removed.

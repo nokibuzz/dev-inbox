@@ -65,7 +65,8 @@ same view every run).
 ## Set it up for real
 
 ```bash
-node dist/cli.js wizard    # step by step: Jira, GitLab, Argo CD, calendar, alerts, health checks, agent hooks (also /wizard inside the inbox)
+node dist/cli.js wizard    # a menu: pick one part (Jira, GitLab, Argo CD, calendar, alerts, Teams, health, agent hooks); also /wizard in the inbox
+node dist/cli.js wizard jira   # only that part
 node dist/cli.js wizard --profile team.viperterm-profile.json   # with your team's defaults (hosts, boards, groups)
 node dist/cli.js doctor    # what works (✓), what to fix (✗), what is off (–), not tested (? with --offline)
 node dist/cli.js doctor --copy   # the same, redacted (no hosts, e-mails, tokens, home path), for a bug report
@@ -76,8 +77,11 @@ The first time you open the inbox, a short **guide** walks you through it: what 
 groups, how to clear cards, your agents, focus, and the commands. Press `s` to skip it. Type `/guide` in the
 inbox (or run `dev-inbox guide`) to see it again.
 
-The `wizard` asks which tools you use. It shows where to create each token, reads tokens without echo, and
-writes:
+The `wizard` is a menu, not a long questionnaire. Every part shows its state (✓ works, ✗ needs a fix, – off,
+· not set up) and what it holds (your boards, your Argo CD names). Pick one with ↑/↓ and Enter (or its number),
+answer only its questions, and it is saved at once. `dev-inbox wizard <part>` opens one part directly
+(`code`, `jira`, `deploys`, `calendar`, `agents`, `alerts`, `teams`, `health`, `service`); `--all` asks every part
+in order. It shows where to create each token, reads tokens without echo, and writes:
 
 - `~/.dev-inbox/config.json`: your sources and settings. No secrets.
 - `~/.dev-inbox/secrets.env` (mode 600): tokens. The config refers to them as `${GITLAB_TOKEN}`.
@@ -91,15 +95,20 @@ reason (login rejected, board not found, rate limit, a sign-in page instead of t
 another token, keep the source off, or save it anyway. A Jira token rejected by the site is tried once more on the
 Atlassian API gateway, so classic and scoped tokens both work without a question.
 
-**Several Jira sites or boards, several Argo CD instances.** After the first Jira, the wizard offers another one
-and asks what to call it and each board ("Spring board", "Incident Management"). Cards then show that name. Argo CD
-works the same way: each instance gets a name ("Test cluster", "Prod") and its own token. The same Atlassian
-account can be reused for a second Jira on the same site.
+**Jira: paste the links you follow.** A board (`…/boards/128`), a dashboard (`…/jira/dashboards/12345`), a saved
+filter (`…?filter=10042`) or a search (`…?jql=…`): copy it from the address bar. The site comes from the link. You
+name each one ("Payments sprint", "Incidents"), and that name is the **category** every card shows; a card about an issue
+on none of them says `Jira · other`. A dashboard is read through the filters of its gadgets (once an hour); if none
+is found, doctor says so and asks for the board or filter link instead.
 
-**Calendar (step 4).** Pick one or more: an Outlook or Google calendar link (ICS, no admin and no app registration),
+**Several Jira sites, several Argo CD instances.** After the first Jira, the wizard offers another one and asks
+what to call it ("Incident Management"). Argo CD works the same way: each instance gets a name ("Test cluster",
+"Prod") and its own token. The same Atlassian account can be reused for a second Jira on the same site.
+
+**Calendar (`dev-inbox wizard calendar`).** Pick one or more: an Outlook or Google calendar link (ICS, no admin and no app registration),
 Google Calendar through MCP, or Teams/Outlook through Microsoft Graph. See [docs/calendar-ics.md](docs/calendar-ics.md).
 
-**Health checks (step 7).** Pick one or more: Grafana (Prometheus and Loki), Sentry, VictoriaLogs (with an optional
+**Health checks (`dev-inbox wizard health`).** Pick one or more: Grafana (Prometheus and Loki), Sentry, VictoriaLogs (with an optional
 personal access token and tenant), or an HTTP health endpoint.
 
 **Team defaults.** `--profile <file>` reads the `inbox` section of a ViperTerm team profile: Jira site and board
@@ -202,7 +211,7 @@ or "payments-worker-prod is healthy 15 min after your deploy" with "error rate 1
 early. **"Healthy" needs the whole picture:** every configured probe read, and a baseline to compare with. A
 probe that failed, an answer Dev Inbox does not understand, or no baseline gives "Could not check: check
 needed", never "all good". The verdict
-joins the deploy card (`HEALTH`) and the timeline. Set it up in the wizard (step 7); `dev-inbox health test`
+joins the deploy card (`HEALTH`) and the timeline. Set it up with `dev-inbox wizard health`; `dev-inbox health test`
 runs every probe now, without a deploy, to see that the config works.
 
 ```json
@@ -273,11 +282,12 @@ Meet or Webex link in the invite opens with the card.
 - **Each alert goes out once,** even with the inbox and the daemon both running. More than three at once become
   one summary.
 - **Menu bar:** `dev-inbox setup xbar` for xbar or SwiftBar (`status --xbar`).
-- **Teams:** the same alerts can go to a Teams channel or chat through a **Teams Workflows webhook** (channel ⋯ →
-  Workflows → "Post to a channel when a webhook request is received"). The wizard asks for the URL (hidden; stored in
-  `secrets.env` as `TEAMS_WEBHOOK_URL`) and can send a test card. Each alert is sent at most once: a send with no
-  answer is not repeated, so the channel never gets duplicates. Doctor separates *accepted by Teams Workflows*
-  (HTTP 202) from *delivered*: Workflows does not report delivery, so check the channel after the test. Demo data
+- **Teams:** the same alerts can go to your **private chat with Flow bot** through a **Teams Workflows webhook**
+  (Apps → Workflows → "Send webhook alerts to a chat" → Post in: Chat with Flow bot). Personal alerts never go to a
+  group chat. The wizard asks for the URL (hidden; stored in `secrets.env` as `TEAMS_WEBHOOK_URL`) and can send a
+  test card. Each alert is sent at most once: a send with no answer is not repeated, so the chat never gets
+  duplicates. Doctor separates *accepted by Teams Workflows* (HTTP 202) from *delivered*: Workflows does not report
+  delivery, so check the Flow bot chat after the test. Demo data
   never goes to Teams.
 - `dev-inbox alert test` sends a test alert to the desktop and, when set up, to Teams. Alerts from demo data are
   labeled `[SYNTHETIC]`.

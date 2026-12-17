@@ -27,7 +27,7 @@ export async function healthCommand(config: AppConfig, args: string[], now: Date
   const json = args.includes('--json');
   if (args[0] === 'test') {
     if (!cfg) {
-      console.error('No health checks configured. Run `dev-inbox wizard` (step "Health checks") or add "health" to config.json.');
+      console.error('No health checks configured. Run `dev-inbox wizard health` or add "health" to config.json.');
       return 2;
     }
     const name = args.find((a, i) => i > 0 && !a.startsWith('--'));

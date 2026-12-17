@@ -3,10 +3,10 @@ import { maskSecrets } from './mask.js';
 import { errorDetail, type FetchLike } from './rest/http.js';
 
 /**
- * Teams alerts through a Teams Workflows webhook ("Post to a channel/chat when a webhook request is
- * received"). Dev Inbox only posts; it never reads Teams through this URL. The URL is a secret: it lives
+ * Teams alerts through a Teams Workflows webhook ("Send webhook alerts to a chat", posted by Flow bot in
+ * your private chat with Flow bot). Dev Inbox only posts; it never reads Teams through this URL. The URL is a secret: it lives
  * in secrets.env as TEAMS_WEBHOOK_URL. Delivery is at most once: an alert is claimed before it is sent,
- * and an uncertain send (timeout, network error) is not repeated, so a channel never gets duplicates.
+ * and an uncertain send (timeout, network error) is not repeated, so the chat never gets duplicates.
  */
 export interface TeamsConfig {
   /** "${TEAMS_WEBHOOK_URL}" in config.json; the real URL only in secrets.env. */
@@ -77,6 +77,6 @@ export async function postTeams(url: string, payload: object, doFetch: FetchLike
     return { state: 'uncertain', detail: `no answer (${err instanceof Error ? err.message : String(err)}): it may have been posted; not sent again` };
   }
   const text = await res.text().catch(() => '');
-  if (res.ok) return { state: 'accepted', status: res.status, detail: `accepted by Teams Workflows (HTTP ${res.status}); delivery to the channel is not confirmed` };
+  if (res.ok) return { state: 'accepted', status: res.status, detail: `accepted by Teams Workflows (HTTP ${res.status}); delivery to the chat is not confirmed` };
   return { state: 'rejected', status: res.status, detail: `HTTP ${res.status}${text ? `: ${errorDetail(text)}` : ''}${res.status === 404 || res.status === 401 ? ' → the flow was deleted or the URL changed: paste the new URL in dev-inbox wizard' : ''}` };
 }

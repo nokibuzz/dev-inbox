@@ -37,13 +37,16 @@ export interface Check {
 const ICON: Record<CheckState, string> = { ok: '✓', fix: '✗', off: '–', untested: '?' };
 const tilde = (p: string) => p.replace(homedir(), '~');
 
-export function formatDoctor(checks: Check[], color = false): string {
+/** `brief`: only what works and what to fix; parts you did not set up are one count, not a line each. */
+export function formatDoctor(checks: Check[], color = false, opts: { brief?: boolean } = {}): string {
   const paint = (s: CheckState, t: string) => (!color ? t : s === 'ok' ? `\x1b[32m${t}\x1b[0m` : s === 'fix' ? `\x1b[31m${t}\x1b[0m` : `\x1b[2m${t}\x1b[0m`);
-  const width = Math.max(...checks.map((c) => c.name.length)) + 2;
-  const lines = checks.map((c) => `  ${paint(c.state, ICON[c.state])} ${c.name.padEnd(width)}${c.detail}`);
+  const shown = opts.brief ? checks.filter((c) => c.state !== 'off') : checks;
+  const width = Math.max(0, ...shown.map((c) => c.name.length)) + 2;
+  const lines = shown.map((c) => `  ${paint(c.state, ICON[c.state])} ${c.name.padEnd(width)}${c.detail}`);
   const count = (s: CheckState) => checks.filter((c) => c.state === s).length;
   const summary = [`${count('ok')} ok`, count('fix') ? `${count('fix')} to fix` : '', count('off') ? `${count('off')} off` : '', count('untested') ? `${count('untested')} not tested` : ''].filter(Boolean).join(' · ');
-  return ['Dev Inbox doctor', ...lines, '', summary, count('fix') || count('off') ? 'Fix or add: dev-inbox wizard' : ''].filter((l, i, a) => l || i < a.length - 1).join('\n');
+  const more = opts.brief && count('off') ? `${count('off')} not set up or off: dev-inbox doctor lists them` : '';
+  return ['Dev Inbox doctor', ...lines, '', summary, ...(more ? [more] : []), count('fix') || count('off') ? 'Fix or add: dev-inbox wizard' : ''].filter((l, i, a) => l || i < a.length - 1).join('\n');
 }
 
 /** Why a call failed, in words a developer can act on. `type` is the source type (REST sources differ). */
@@ -276,13 +279,13 @@ async function alertsCheck(config: AppConfig): Promise<Check> {
   }
   const running = daemon && Date.now() - new Date(daemon.at).getTime() < 3 * 60_000;
   if (running) return { name: 'alerts', state: 'ok', detail: `${where} · daemon running (pid ${daemon!.pid}), alerts also when the inbox is closed` };
-  return { name: 'alerts', state: where === 'none' ? 'off' : 'ok', detail: `${where} · only while the inbox is open (background: dev-inbox wizard, step Alerts)` };
+  return { name: 'alerts', state: where === 'none' ? 'off' : 'ok', detail: `${where} · only while the inbox is open (background: dev-inbox wizard service)` };
 }
 
 /** Teams alerts: set up, secret present, URL shape, and the last send (accepted is not delivered). */
 async function teamsCheck(config: AppConfig): Promise<Check> {
   const raw = config.alerts?.teams;
-  if (!raw?.webhook) return { name: 'teams alerts', state: 'off', detail: 'not set up (dev-inbox wizard, step Alerts: Teams Workflows webhook)' };
+  if (!raw?.webhook) return { name: 'teams alerts', state: 'off', detail: 'not set up (dev-inbox wizard teams: your private chat with Flow bot)' };
   if (raw.enabled === false) return { name: 'teams alerts', state: 'off', detail: 'turned off in config (alerts.teams.enabled)' };
   const cfg = alertsOf(config).teams;
   if (!cfg?.webhook) return { name: 'teams alerts', state: 'fix', detail: 'TEAMS_WEBHOOK_URL not set in secrets.env · dev-inbox wizard' };
@@ -304,7 +307,7 @@ async function teamsCheck(config: AppConfig): Promise<Check> {
 
 /** Post-deploy health: configured services, and whether each probe server can start here. */
 export function healthCheck(config: AppConfig, has: (bin: string) => boolean = (b) => spawnSync('which', [b], { stdio: 'ignore' }).status === 0): Check {
-  if (!config.health?.services?.length) return { name: 'health checks', state: 'off', detail: 'no post-deploy checks (dev-inbox wizard, step Health checks)' };
+  if (!config.health?.services?.length) return { name: 'health checks', state: 'off', detail: 'no post-deploy checks (dev-inbox wizard health)' };
   const cfg = healthOf(config)!;
   const missingSecret = Object.keys(config.health.servers ?? {}).filter((n) => !cfg.servers?.[n]);
   const missingBin = Object.entries(cfg.servers ?? {})

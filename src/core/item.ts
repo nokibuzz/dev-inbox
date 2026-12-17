@@ -29,6 +29,8 @@ export interface InboxItem {
   title: string;
   url?: string;
   project?: string;
+  /** Where the card comes from, in your words: a named Jira board ("Payments sprint"), "Jira · other", a watched chat. */
+  category?: string;
   author?: string;
   /** ISO-8601. When the item started to matter (created, requested, failed). */
   createdAt: string;
